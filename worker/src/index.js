@@ -827,6 +827,30 @@ export default {
           if (!/^image\//.test(file.type || '') || file.size > 12 * 1024 * 1024) return json({ error: 'Images up to 12 MB only.' }, 400);
           return json({ ok: true, url: await storeFile(env, url.origin, 'progress/' + c.slug, file) });
         }
+        // Self-coached clients (sections.tracker.self) manage their own training:
+        // they can rewrite their own training_plan and add to the shared custom
+        // exercise library. Nobody else's page can.
+        if (body.action === 'plan_save' || body.action === 'exlib' || body.action === 'exlib_add') {
+          const self = !!(((c.sections || {}).tracker || {}).self);
+          if (!self) return json({ error: 'not allowed' }, 403);
+          if (body.action === 'exlib') {
+            return json({ ok: true, lib: (await rpc(env, 'setting_get', { k: 'ex_custom' })) || {} });
+          }
+          if (body.action === 'exlib_add') {
+            const cat = String(body.cat || '').trim().slice(0, 40), name = String(body.name || '').trim().slice(0, 80);
+            const video = String(body.video || '').trim().slice(0, 300);
+            if (!cat) return json({ error: 'muscle group required' }, 400);
+            const lib = (await rpc(env, 'setting_get', { k: 'ex_custom' })) || {};
+            lib[cat] = Array.isArray(lib[cat]) ? lib[cat] : [];
+            if (name && !lib[cat].some(x => (x[0] || '').toLowerCase() === name.toLowerCase())) lib[cat].push([name, video]);
+            return json({ ok: true, lib: await rpc(env, 'setting_set', { k: 'ex_custom', v: lib }) });
+          }
+          const tp = body.training_plan;
+          if (!tp || typeof tp !== 'object' || !Array.isArray(tp.days) || !Array.isArray(tp.weeks)) return json({ error: 'bad plan' }, 400);
+          const sections = { ...(c.sections || {}), training_plan: tp };
+          const client = await rpc(env, 'update', { id: c.id, sections });
+          return json({ ok: true, training_plan: ((client || {}).sections || {}).training_plan || tp });
+        }
         if (body.action === 'save') {
           if (!['daily', 'weekly', 'training'].includes(body.kind) || !isDay(body.day)) return json({ error: 'bad entry' }, 400);
           const log = await logRpc(env, 'upsert', { client_id: c.id, kind: body.kind, day: body.day, data: cleanLog(body.data) });
