@@ -589,7 +589,10 @@ export default {
 
           if (action === 'newpin') {
             if (!body.id) return json({ error: 'id required' }, 400);
-            const client = await rpc(env, 'update', { id: body.id, pin: newPin(), pin_fails: 0, pin_locked_until: null });
+            // Julian can pick the code himself; otherwise a random one.
+            const chosen = body.pin == null || body.pin === '' ? null : String(body.pin).trim();
+            if (chosen !== null && !/^\d{4}$/.test(chosen)) return json({ error: 'The code must be 4 digits' }, 400);
+            const client = await rpc(env, 'update', { id: body.id, pin: chosen || newPin(), pin_fails: 0, pin_locked_until: null });
             return client ? json({ ok: true, client }) : json({ error: 'not found' }, 404);
           }
 
