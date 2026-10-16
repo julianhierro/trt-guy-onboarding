@@ -137,6 +137,24 @@ const CORS = {
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
 
+/* What is for sale, and what a buyer gets. Amounts are in cents and are the
+   only source of truth for price — the order page just renders them. The
+   fertility guide rides along as the free bonus, which is why its tag is here
+   too: GHL already delivers off that tag. */
+const PRODUCTS = {
+  'sports-trt-guide': {
+    amount: 2999,
+    currency: 'usd',
+    name: 'TRT vs. Sports TRT/HRT vs. Running Steroid Cycles',
+    source: 'Sports TRT Guide order',
+    tags: ['trt-guy', 'sports-trt-guide', 'fertility-guide'],
+    downloads: [
+      { label: 'The Sports TRT Guide', url: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Sports-TRT-Guide.pdf' },
+      { label: 'Bonus: The Fertility Guide', url: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Fertility-Guide.pdf' },
+    ],
+  },
+};
+
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const safeName = n => (n || 'file').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(-60);
 
@@ -899,6 +917,71 @@ export default {
         }
       })());
       return json({ success: true, contactId: cid, tags });
+    }
+
+    /* ── Paid guide checkout ───────────────────────────────────────────────
+       The price lives HERE, never in the page: the browser says which product
+       it wants, the worker decides what that costs. /pay-intent opens a Stripe
+       PaymentIntent; /pay-done re-checks with Stripe that it really was paid
+       before anything is tagged or delivered — a browser saying "paid" is not
+       evidence. Stripe's own card fields hold the card; it never reaches us. */
+    if (url.pathname === '/pay-intent' || url.pathname === '/pay-done') {
+      if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+      if (!env.STRIPE_SECRET_KEY) return json({ error: 'Payments are not configured yet.' }, 503);
+      const d = await request.json().catch(() => ({}));
+
+      const stripe = (path, params) => fetch('https://api.stripe.com/v1/' + path, {
+        method: params ? 'POST' : 'GET',
+        headers: {
+          Authorization: 'Bearer ' + env.STRIPE_SECRET_KEY,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params ? new URLSearchParams(params).toString() : undefined,
+      });
+
+      if (url.pathname === '/pay-intent') {
+        const prod = PRODUCTS[(d.product || '').toString()];
+        if (!prod) return json({ error: 'Unknown product' }, 400);
+        const email = (d.email || '').toString().trim();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'A valid email is required' }, 400);
+        const r = await stripe('payment_intents', {
+          amount: String(prod.amount),
+          currency: prod.currency,
+          'automatic_payment_methods[enabled]': 'true',
+          receipt_email: email,
+          description: prod.name,
+          'metadata[product]': d.product,
+          'metadata[email]': email,
+          'metadata[name]': (d.name || '').toString().trim().slice(0, 80),
+        });
+        const pi = await r.json();
+        if (!r.ok) return json({ error: (pi.error && pi.error.message) || 'Stripe error' }, 502);
+        return json({ clientSecret: pi.client_secret, amount: prod.amount, currency: prod.currency });
+      }
+
+      // /pay-done — confirm with Stripe, then tag in GHL and hand back the files.
+      const id = (d.paymentIntentId || '').toString();
+      if (!/^pi_[A-Za-z0-9_]+$/.test(id)) return json({ error: 'Bad payment reference' }, 400);
+      const r = await stripe('payment_intents/' + id);
+      const pi = await r.json();
+      if (!r.ok) return json({ error: 'Could not verify the payment' }, 502);
+      if (pi.status !== 'succeeded') return json({ error: 'Payment not completed', status: pi.status }, 402);
+      const prod = PRODUCTS[(pi.metadata && pi.metadata.product) || ''];
+      if (!prod || pi.amount_received < prod.amount) return json({ error: 'Payment did not match the product' }, 402);
+
+      const email = (pi.metadata.email || pi.receipt_email || '').toString().trim();
+      const name = (pi.metadata.name || '').toString().trim();
+      const up = await ghl(env, 'POST', '/contacts/upsert', {
+        locationId: env.LOCATION_ID,
+        email,
+        firstName: name.split(' ')[0] || '',
+        lastName: name.split(' ').slice(1).join(' '),
+        source: prod.source,
+        tags: prod.tags,
+      });
+      const o = await up.json().catch(() => ({}));
+      const contactId = o && o.contact && o.contact.id;
+      return json({ success: true, contactId: contactId || null, downloads: prod.downloads, name: prod.name });
     }
 
     if (url.pathname === '/optin') {
