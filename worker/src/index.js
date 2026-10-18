@@ -371,14 +371,19 @@ const COPY_KEY = 'client_copy';
 const RESOURCES_KEY = 'resources';
 const STATUSES_KEY = 'statuses';
 
-async function getTemplate(env) {
-  try { return await rpc(env, 'setting_get', { k: TEMPLATE_KEY }); } catch (e) { return null; }
+/* Two templates: the live one every paying client is built from, and a
+   development one for the test profile, so unfinished work can be shaped
+   without it ever being the thing a client gets. */
+const DEV_TEMPLATE_KEY = 'plan_template_dev';
+const templateKey = dev => (dev ? DEV_TEMPLATE_KEY : TEMPLATE_KEY);
+async function getTemplate(env, dev) {
+  try { return await rpc(env, 'setting_get', { k: templateKey(dev) }); } catch (e) { return null; }
 }
 
 // Only fills what the caller left empty — an import or a manual add with its own
 // plan is never overwritten.
 async function seedFromTemplate(env, row) {
-  const t = await getTemplate(env);
+  const t = await getTemplate(env, row.status === 'test');
   if (!t) return row;
   const emptyObj = o => !o || !Object.keys(o).length;
   if (emptyObj(row.sections) && t.sections) row.sections = t.sections;
@@ -553,7 +558,8 @@ export default {
             return json(await ghlIntakes(env, url.searchParams.get('tag') || 'client-onboarded'));
           }
           if (url.searchParams.get('action') === 'template') {
-            return json({ template: await getTemplate(env) });
+            const dev = url.searchParams.get('dev') === '1';
+            return json({ template: await getTemplate(env, dev), dev });
           }
           if (url.searchParams.get('action') === 'copy') {
             return json({ copy: await rpc(env, 'setting_get', { k: COPY_KEY }) });
@@ -634,7 +640,8 @@ export default {
 
           if (action === 'template_save') {
             const t = body.template || {};
-            return json({ ok: true, template: await rpc(env, 'setting_set', { k: TEMPLATE_KEY, v: t }) });
+            const dev = body.dev === true;
+            return json({ ok: true, dev, template: await rpc(env, 'setting_set', { k: templateKey(dev), v: t }) });
           }
 
           if (action === 'delete') {
@@ -844,7 +851,8 @@ export default {
            defines — one definition, edited on the Plan template screen. */
         let template = [];
         try {
-          const tpl = await getTemplate(env);
+          // the test profile follows the development template, everyone else the live one
+          const tpl = await getTemplate(env, c.status === 'test');
           template = ((((tpl || {}).sections) || {}).my_resources || [])
             .filter(r => r && (r.label || '').trim() && r.on !== false)
             .map(r => (r.label || '').trim());
