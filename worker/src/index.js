@@ -148,12 +148,68 @@ const PRODUCTS = {
     name: 'TRT vs. Sports TRT/HRT vs. Running Steroid Cycles',
     source: 'Sports TRT Guide order',
     tags: ['trt-guy', 'sports-trt-guide', 'fertility-guide'],
-    downloads: [
-      { label: 'The Sports TRT Guide', url: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Sports-TRT-Guide.pdf' },
-      { label: 'Bonus: The Fertility Guide', url: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Fertility-Guide.pdf' },
-    ],
+    maxDownloads: 6,
+    days: 30,
+    // The PDFs live at a path that is never published anywhere — buyers only
+    // ever see /dl/<token>/<slug>, which counts against their limit.
+    files: {
+      guide: { label: 'The Sports TRT Guide', name: 'TRT-Guy-Sports-TRT-Guide.pdf',
+               src: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Sports-TRT-Guide.pdf' },
+      bonus: { label: 'Bonus: The Fertility Guide', name: 'TRT-Guy-Fertility-Guide.pdf',
+               src: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Fertility-Guide.pdf' },
+    },
+  },
+  // A real $1 charge for walking the whole chain end to end. Off the pixel and
+  // off the real tags so a test cannot skew anything.
+  'test-1': {
+    amount: 100,
+    currency: 'usd',
+    name: 'Test order \u2014 $1',
+    source: 'Test order',
+    tags: ['trt-guy', 'test-purchase'],
+    noPixel: true,
+    maxDownloads: 3,
+    days: 7,
+    files: {
+      guide: { label: 'The Sports TRT Guide', name: 'TRT-Guy-Sports-TRT-Guide.pdf',
+               src: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Sports-TRT-Guide.pdf' },
+      bonus: { label: 'Bonus: The Fertility Guide', name: 'TRT-Guy-Fertility-Guide.pdf',
+               src: 'https://trt-guy.com/order/files/k7q2m9/TRT-Guy-Fertility-Guide.pdf' },
+    },
   },
 };
+
+/* Coupons. Codes and their deadline live here, with the prices — a browser can
+   send a code, never a discount. An expired code is simply not a code any more. */
+const COUPONS = {
+  TRT30: { percent: 30, expires: '2026-10-18T20:41:20Z', products: ['sports-trt-guide'] },
+};
+function coupon(code, productKey) {
+  const c = COUPONS[String(code || '').trim().toUpperCase()];
+  if (!c) return { ok: false, reason: 'unknown' };
+  if (c.products && c.products.indexOf(productKey) === -1) return { ok: false, reason: 'wrong-product' };
+  if (new Date(c.expires).getTime() <= Date.now()) return { ok: false, reason: 'expired', expires: c.expires };
+  return { ok: true, code: String(code).trim().toUpperCase(), percent: c.percent, expires: c.expires };
+}
+function priced(prod, c) {
+  if (!c || !c.ok) return prod.amount;
+  return Math.max(50, Math.round(prod.amount * (100 - c.percent) / 100));
+}
+
+// Download tokens live in their own SECURITY DEFINER function (tg_download_api),
+// so the client-manager one stays untouched.
+async function dlRpc(env, op, payload = {}) {
+  const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/tg_download_api`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_KEY, Authorization: `Bearer ${env.SUPABASE_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tok: env.TG_DB_TOKEN, op, payload }),
+  });
+  const txt = await r.text();
+  if (!r.ok) throw new Error(`download db ${op} failed (${r.status}): ${txt.slice(0, 160)}`);
+  try { return JSON.parse(txt); } catch (e) { return null; }
+}
+const newToken = () => (crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '')).slice(0, 40);
+
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const safeName = n => (n || 'file').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(-60);
@@ -956,47 +1012,110 @@ export default {
       return json({ success: true, contactId: cid, tags });
     }
 
+    /* ── /dl/<token>/<file> ── the only way a buyer reaches a PDF.
+       Each hit claims one of their downloads; past the limit or the expiry it
+       stops. The real file path is never shown to anyone. */
+    if (url.pathname.startsWith('/dl/')) {
+      const [, , token, which] = url.pathname.split('/');
+      if (!token || !which) return new Response('Not found', { status: 404, headers: CORS });
+      let claim;
+      try { claim = await dlRpc(env, 'claim', { token }); }
+      catch (e) { return new Response('Download service unavailable', { status: 503, headers: CORS }); }
+      if (!claim || !claim.ok) {
+        const why = claim && claim.reason;
+        const msg = why === 'limit'
+          ? `You have used all ${claim.max} downloads on this link. Reply to your receipt email and I'll reset it.`
+          : why === 'expired' ? 'This download link has expired. Reply to your receipt email and I\'ll send a fresh one.'
+          : 'This download link is not valid.';
+        return new Response(msg, { status: why === 'unknown' ? 404 : 410, headers: { ...CORS, 'Content-Type': 'text/plain; charset=utf-8' } });
+      }
+      const prod = PRODUCTS[claim.product];
+      const file = prod && prod.files[which];
+      if (!file) return new Response('Not found', { status: 404, headers: CORS });
+      const upstream = await fetch(file.src, { cf: { cacheEverything: true } });
+      if (!upstream.ok) return new Response('The file could not be fetched', { status: 502, headers: CORS });
+      return new Response(upstream.body, {
+        headers: { ...CORS, 'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${file.name}"`,
+          'Cache-Control': 'no-store',
+          'X-Downloads-Used': String(claim.used), 'X-Downloads-Max': String(claim.max) },
+      });
+    }
+
     /* ── Paid guide checkout ───────────────────────────────────────────────
        The price lives HERE, never in the page: the browser says which product
-       it wants, the worker decides what that costs. /pay-intent opens a Stripe
-       PaymentIntent; /pay-done re-checks with Stripe that it really was paid
-       before anything is tagged or delivered — a browser saying "paid" is not
-       evidence. Stripe's own card fields hold the card; it never reaches us. */
-    if (url.pathname === '/pay-intent' || url.pathname === '/pay-done') {
+       it wants, the worker decides what that costs. /pay-done re-checks with
+       Stripe that it really was paid before anything is tagged or delivered —
+       a browser saying "paid" is not evidence. Stripe's own fields hold the
+       card; it never reaches us. */
+    if (url.pathname === '/pay-intent' || url.pathname === '/pay-done'
+        || url.pathname === '/pay-email' || url.pathname === '/coupon') {
       if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
-      if (!env.STRIPE_SECRET_KEY) return json({ error: 'Payments are not configured yet.' }, 503);
       const d = await request.json().catch(() => ({}));
+      // Test mode runs on Stripe's test keys. Live is the default, and a test
+      // run must never fall through to the live key.
+      const testMode = d.test === true;
+      if (testMode && !env.STRIPE_SECRET_KEY_TEST) return json({ error: 'Test mode is not configured (STRIPE_SECRET_KEY_TEST is not set).' }, 503);
+      const SK = testMode ? env.STRIPE_SECRET_KEY_TEST : env.STRIPE_SECRET_KEY;
+      if (!SK) return json({ error: 'Payments are not configured yet.' }, 503);
 
       const stripe = (path, params) => fetch('https://api.stripe.com/v1/' + path, {
         method: params ? 'POST' : 'GET',
-        headers: {
-          Authorization: 'Bearer ' + env.STRIPE_SECRET_KEY,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
+        headers: { Authorization: 'Bearer ' + SK, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: params ? new URLSearchParams(params).toString() : undefined,
       });
+
+      if (url.pathname === '/coupon') {
+        const prod = PRODUCTS[(d.product || '').toString()];
+        if (!prod) return json({ error: 'Unknown product' }, 400);
+        const c = coupon(d.code, d.product);
+        if (!c.ok) return json({ ok: false, reason: c.reason, expires: c.expires || null });
+        return json({ ok: true, code: c.code, percent: c.percent, expires: c.expires,
+                      was: prod.amount, amount: priced(prod, c), currency: prod.currency });
+      }
 
       if (url.pathname === '/pay-intent') {
         const prod = PRODUCTS[(d.product || '').toString()];
         if (!prod) return json({ error: 'Unknown product' }, 400);
+        // No email needed yet: the form opens the payment as the page loads and
+        // /pay-email attaches the buyer just before it is confirmed.
         const email = (d.email || '').toString().trim();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'A valid email is required' }, 400);
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'That email does not look right' }, 400);
+        const c = coupon(d.coupon, d.product);
+        const amount = priced(prod, c);
         const r = await stripe('payment_intents', {
-          amount: String(prod.amount),
+          amount: String(amount),
           currency: prod.currency,
           'automatic_payment_methods[enabled]': 'true',
-          receipt_email: email,
+          ...(email ? { receipt_email: email } : {}),
           description: prod.name,
           'metadata[product]': d.product,
           'metadata[email]': email,
           'metadata[name]': (d.name || '').toString().trim().slice(0, 80),
+          ...(c.ok ? { 'metadata[coupon]': c.code, 'metadata[amount]': String(amount) } : {}),
         });
         const pi = await r.json();
         if (!r.ok) return json({ error: (pi.error && pi.error.message) || 'Stripe error' }, 502);
-        return json({ clientSecret: pi.client_secret, amount: prod.amount, currency: prod.currency });
+        return json({ clientSecret: pi.client_secret, amount, listAmount: prod.amount,
+                      coupon: c.ok ? { code: c.code, percent: c.percent } : null,
+                      currency: prod.currency, livemode: !!pi.livemode });
       }
 
-      // /pay-done — confirm with Stripe, then tag in GHL and hand back the files.
+      if (url.pathname === '/pay-email') {
+        const id = (d.paymentIntentId || '').toString();
+        const email = (d.email || '').toString().trim();
+        if (!/^pi_[A-Za-z0-9_]+$/.test(id)) return json({ error: 'Bad payment reference' }, 400);
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'A valid email is required' }, 400);
+        const r = await stripe('payment_intents/' + id, {
+          receipt_email: email,
+          'metadata[email]': email,
+          'metadata[name]': (d.name || '').toString().trim().slice(0, 80),
+        });
+        if (!r.ok) return json({ error: 'Could not attach your email' }, 502);
+        return json({ ok: true });
+      }
+
+      // /pay-done — confirm with Stripe, then tag, deliver and count.
       const id = (d.paymentIntentId || '').toString();
       if (!/^pi_[A-Za-z0-9_]+$/.test(id)) return json({ error: 'Bad payment reference' }, 400);
       const r = await stripe('payment_intents/' + id);
@@ -1004,7 +1123,10 @@ export default {
       if (!r.ok) return json({ error: 'Could not verify the payment' }, 502);
       if (pi.status !== 'succeeded') return json({ error: 'Payment not completed', status: pi.status }, 402);
       const prod = PRODUCTS[(pi.metadata && pi.metadata.product) || ''];
-      if (!prod || pi.amount_received < prod.amount) return json({ error: 'Payment did not match the product' }, 402);
+      // A discounted order paid less than list on purpose — check against what
+      // the worker itself priced at the time, which is recorded on the payment.
+      const expected = pi.metadata && pi.metadata.amount ? parseInt(pi.metadata.amount, 10) : (prod && prod.amount);
+      if (!prod || !expected || pi.amount_received < expected) return json({ error: 'Payment did not match the product' }, 402);
 
       const email = (pi.metadata.email || pi.receipt_email || '').toString().trim();
       const name = (pi.metadata.name || '').toString().trim();
@@ -1013,12 +1135,70 @@ export default {
         email,
         firstName: name.split(' ')[0] || '',
         lastName: name.split(' ').slice(1).join(' '),
-        source: prod.source,
-        tags: prod.tags,
+        source: testMode ? prod.source + ' (test)' : prod.source,
+        tags: testMode ? ['trt-guy', 'test-purchase'] : prod.tags,
       });
       const o = await up.json().catch(() => ({}));
       const contactId = o && o.contact && o.contact.id;
-      return json({ success: true, contactId: contactId || null, downloads: prod.downloads, name: prod.name });
+
+      // One token per order. A refresh of the thank-you page must not mint a
+      // second one, so it is remembered on the payment itself.
+      const token = (pi.metadata && pi.metadata.dl) || await (async () => {
+        const t = newToken();
+        await dlRpc(env, 'create', { token: t, email, product: pi.metadata.product, pi: pi.id, max: prod.maxDownloads, days: prod.days });
+        await stripe('payment_intents/' + pi.id, { 'metadata[dl]': t, 'metadata[product]': pi.metadata.product, 'metadata[email]': email, 'metadata[name]': name });
+        return t;
+      })();
+
+      const base = url.origin + '/dl/' + token + '/';
+      const downloads = Object.keys(prod.files).map(k => ({ label: prod.files[k].label, url: base + k }));
+
+      // The delivery email, sent once — the same links, so the counter follows
+      // them whether they download from the page or the inbox.
+      if (contactId && !(pi.metadata && pi.metadata.emailed)) {
+        try {
+          const rows = downloads.map(x =>
+            `<p style="margin:0 0 14px"><a href="${x.url}" style="display:inline-block;background:#1a5cff;color:#fff;text-decoration:none;font-weight:700;padding:13px 22px;border-radius:10px">${esc(x.label)} &darr;</a></p>`).join('');
+          await ghl(env, 'POST', '/conversations/messages', {
+            type: 'Email', contactId,
+            subject: 'Your guide is ready to download',
+            html: `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.6;color:#0b0d10">
+              <p>${esc(name ? name.split(' ')[0] : 'Hey')} — thanks for picking this up.</p>
+              <p>Here are your downloads:</p>${rows}
+              <p style="color:#5b6572;font-size:13px">These links work for ${prod.maxDownloads} downloads over the next ${prod.days} days, so save the files somewhere safe. If you run out, just reply to this email and I'll reset them.</p>
+              <p>&mdash; Julian</p></div>`,
+            emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
+          });
+          await stripe('payment_intents/' + pi.id, { 'metadata[emailed]': '1' });
+        } catch (e) {}
+      }
+
+      /* Purchase → Meta, from the server. The browser copy fires on the
+         thank-you page with the same event_id, so Meta merges them. */
+      const eventId = 'pur_' + pi.id;
+      if (!testMode && !prod.noPixel && !(pi.metadata && pi.metadata.pixeled)) {
+        const fire = (async () => {
+          try {
+            await fetch(url.origin + '/capi', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event: 'Purchase', event_id: eventId,
+                source_url: 'https://trt-guy.com/order/thanks/',
+                email, first_name: name.split(' ')[0] || undefined,
+                custom: { value: expected / 100, currency: prod.currency.toUpperCase(),
+                          content_name: prod.name, content_type: 'product', num_items: 1 },
+              }),
+            });
+            await stripe('payment_intents/' + pi.id, { 'metadata[pixeled]': '1' });
+          } catch (e) {}
+        })();
+        if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(fire); else await fire;
+      }
+
+      return json({ success: true, contactId: contactId || null, downloads, name: prod.name,
+                    maxDownloads: prod.maxDownloads, days: prod.days,
+                    pixel: (testMode || prod.noPixel) ? null
+                      : { eventId, value: expected / 100, currency: prod.currency.toUpperCase(), contentName: prod.name } });
     }
 
     if (url.pathname === '/optin') {
