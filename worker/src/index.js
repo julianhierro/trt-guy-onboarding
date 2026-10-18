@@ -783,7 +783,17 @@ export default {
               .map(r => ({ label: r.label, link: (r.link || '').trim() }));
           }
         } catch (e) {}
-        return json({ client: publicClient(c), resources });
+        /* The plan template's own Program Resource rows travel with the
+           client, so his page shows the same set of slots the template
+           defines — one definition, edited on the Plan template screen. */
+        let template = [];
+        try {
+          const tpl = await getTemplate(env);
+          template = ((((tpl || {}).sections) || {}).my_resources || [])
+            .filter(r => r && (r.label || '').trim() && r.on !== false)
+            .map(r => (r.label || '').trim());
+        } catch (e) {}
+        return json({ client: publicClient(c), resources, template });
         }
       } catch (err) {
         return json({ error: err.message }, 502);
