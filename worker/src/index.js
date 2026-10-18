@@ -852,7 +852,7 @@ export default {
         let template = [];
         try {
           // the test profile follows the development template, everyone else the live one
-          const tpl = await getTemplate(env, c.status === 'test');
+          const tpl = await getTemplate(env, c.status === 'test' || !!(((c.sections || {}).dev || {}).on));
           template = ((((tpl || {}).sections) || {}).my_resources || [])
             .filter(r => r && (r.label || '').trim() && r.on !== false)
             .map(r => (r.label || '').trim());
