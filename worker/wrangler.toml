@@ -20,6 +20,7 @@ EMAIL_FROM = "TRT Guy <julian@trt-guy.com>"
 SUPABASE_URL = "https://nmxrdxkwfuxomytthmfj.supabase.co"
 
 
-# No cron: intakes add themselves to the roster on submit.
+# Webinar reminders sweep. Each step checks its own window, so a missed
+# tick is picked up by the next one.
 [triggers]
-crons = []
+crons = ["*/10 * * * *"]

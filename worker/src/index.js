@@ -311,6 +311,74 @@ async function webRpc(env, op, payload = {}) {
   try { return JSON.parse(txt); } catch (e) { return null; }
 }
 
+// ── Webinar reminders ────────────────────────────────────────────────────────
+// Steps are minutes relative to the start (negative = before). A step only ever
+// goes out if Julian has written copy for it, and `sent` on the row makes every
+// send idempotent, so a cron that fires twice cannot double-mail anyone.
+const WEBINAR_STEPS = [
+  { step: 't24',    at: -24 * 60, grace: 10 * 60 },
+  { step: 't1',     at: -60,      grace: 50 },
+  { step: 't10',    at: -10,      grace: 9 },
+  { step: 'live',   at: 0,        grace: 45 },
+  { step: 'replay', at: 180,      grace: 48 * 60 },
+];
+
+// {{first_name}}, {{join_link}}, {{title}}, {{date}}, {{time}}
+function fillMerge(text, reg, w) {
+  const when = w.starts_at ? new Date(w.starts_at) : null;
+  const fmt = (o) => when ? new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', ...o }).format(when) : '';
+  const map = {
+    first_name: (reg.name || '').split(/\s+/)[0] || 'there',
+    join_link: reg.join_url || w.join_url || '',
+    title: w.title || '',
+    date: fmt({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }),
+    time: when ? fmt({ hour: 'numeric', minute: '2-digit' }) + ' ET' : '',
+  };
+  return String(text || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => (k in map ? map[k] : m));
+}
+
+// Julian writes plain text. Blank lines become paragraphs, single newlines
+// become breaks, and bare links are turned into real links — nothing else.
+function mailHtml(body) {
+  const link = t => t.replace(/(https?:\/\/[^\s<]+[^\s<.,:;!?)])/g, '<a href="$1" style="color:#1a5cff">$1</a>');
+  const paras = String(body).trim().split(/\n{2,}/)
+    .map(p => `<p style="margin:0 0 16px">${link(esc(p)).replace(/\n/g, '<br>')}</p>`).join('');
+  return `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.6;color:#0b0d10">${paras}</div>`;
+}
+
+async function runWebinarReminders(env, only) {
+  if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return { skipped: 'storage not configured' };
+  const list = await webRpc(env, 'webinars', {});
+  const out = [];
+  for (const w of (Array.isArray(list) ? list : [])) {
+    if (!w.active || !w.starts_at) continue;
+    if (only && w.id !== only) continue;
+    const start = Date.parse(w.starts_at);
+    for (const s of WEBINAR_STEPS) {
+      const due = start + s.at * 60000;
+      const now = Date.now();
+      if (now < due || now > due + s.grace * 60000) continue;      // not yet, or too late to be useful
+      const msg = (w.messages || {})[s.step];
+      if (!msg || !String(msg.body || '').trim()) continue;        // no copy written yet
+      const regs = await webRpc(env, 'due', { webinar_id: w.id, step: s.step, limit: 100 });
+      for (const r of (Array.isArray(regs) ? regs : [])) {
+        if (!r.ghl_id) { await webRpc(env, 'mark', { id: r.id, step: s.step }); continue; }
+        try {
+          await ghl(env, 'POST', '/conversations/messages', {
+            type: 'Email', contactId: r.ghl_id,
+            subject: fillMerge(msg.subject || w.title, r, w),
+            html: mailHtml(fillMerge(msg.body, r, w)),
+            emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
+          });
+          await webRpc(env, 'mark', { id: r.id, step: s.step });
+          out.push(`${w.id}/${s.step} -> ${r.email}`);
+        } catch (e) { out.push(`${w.id}/${s.step} FAILED ${r.email}: ${e.message}`); }
+      }
+    }
+  }
+  return { sent: out.length, detail: out };
+}
+
 async function logFunnel(env, op, payload){ try { await rpc(env, op, payload); } catch (e) {} }
 
 // Check-in tracker (daily logs, weekly check-ins, weekly targets) lives in tg_logs,
@@ -519,6 +587,12 @@ async function addIntakeToRoster(env, { email, name, phone, contactId }) {
 }
 
 export default {
+  // Cron (every 10 minutes) — webinar reminders. Each step checks its own
+  // window, so a missed tick is picked up by the next one.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runWebinarReminders(env).catch(() => {}));
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
@@ -1225,6 +1299,13 @@ export default {
     // Webinar registration. The page is ours; Demio only hosts the room, so we
     // hand the registration on to Demio to get the registrant their join link,
     // keep our own copy, and run the reminders off our own table.
+    // Fire the reminder sweep by hand (same code the cron runs).
+    if (url.pathname === '/webinar-run') {
+      if (url.searchParams.get('key') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
+      const r = await runWebinarReminders(env, url.searchParams.get('webinar') || '');
+      return json(r);
+    }
+
     if (url.pathname === '/webinar-register') {
       if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
       if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ error: 'storage not configured' }, 503);
@@ -1232,6 +1313,7 @@ export default {
       const email = (d.email || '').toString().trim().toLowerCase();
       const name = (d.name || '').toString().trim();
       const phone = (d.phone || '').toString().trim();
+      const instagram = (d.instagram || '').toString().trim().replace(/^@+/, '');
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'A valid email is required' }, 400);
       if (!name) return json({ error: 'Your first name is required' }, 400);
 
@@ -1267,14 +1349,15 @@ export default {
           email, firstName: name.split(/\s+/)[0], phone,
           source: (d.source || '').toString() || 'Webinar Registration',
           tags: ['trt-guy', 'webinar', `webinar-${key}`],
+          customFields: instagram ? [{ id: 'gsyco9x3jwYCEgCJMvY1', value: '@' + instagram }] : undefined,
         });
         const o = await up.json();
         cid = (o && o.contact && o.contact.id) || '';
       } catch (e) {}
 
       await webRpc(env, 'register', {
-        webinar_id: key, email, name, phone,
-        sms_ok: !!phone, join_url: joinUrl, ghl_id: cid,
+        webinar_id: key, email, name, phone, instagram,
+        sms_ok: false, join_url: joinUrl, ghl_id: cid,
       });
       await logFunnel(env, 'funnel_log_optin', { email, list: `webinar-${key}` });
 
