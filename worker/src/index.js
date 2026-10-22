@@ -329,12 +329,15 @@ function fillMerge(text, reg, w) {
   const fmt = (o) => when ? new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', ...o }).format(when) : '';
   const map = {
     first_name: (reg.name || '').split(/\s+/)[0] || 'there',
-    join_link: reg.join_url || w.join_url || '',
+    join_link: reg.join_url || w.join_url || '',   // '' => the line holding it is dropped
     title: w.title || '',
     date: fmt({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }),
     time: when ? fmt({ hour: 'numeric', minute: '2-digit' }) + ' ET' : '',
   };
-  return String(text || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => (k in map ? map[k] : m));
+  let out = String(text || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => (k in map ? map[k] : m));
+  // Until there is a room link, a line that was only there to hold it just goes.
+  if (!map.join_link) out = out.split('\n').filter(l => !/\{\{\s*join_link\s*\}\}/.test(l)).join('\n');
+  return out;
 }
 
 // Julian writes plain text. Blank lines become paragraphs, single newlines
@@ -344,6 +347,21 @@ function mailHtml(body) {
   const paras = String(body).trim().split(/\n{2,}/)
     .map(p => `<p style="margin:0 0 16px">${link(esc(p)).replace(/\n/g, '<br>')}</p>`).join('');
   return `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.6;color:#0b0d10">${paras}</div>`;
+}
+
+// Sends one step to one registrant. Returns false when there is no copy for
+// that step yet, which is how an unwritten message stays unsent.
+async function sendWebinarStep(env, w, reg, step) {
+  const msg = (w.messages || {})[step];
+  if (!msg || !String(msg.body || '').trim()) return false;
+  if (!reg.ghl_id) return false;
+  await ghl(env, 'POST', '/conversations/messages', {
+    type: 'Email', contactId: reg.ghl_id,
+    subject: fillMerge(msg.subject || w.title, reg, w),
+    html: mailHtml(fillMerge(msg.body, reg, w)),
+    emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
+  });
+  return true;
 }
 
 async function runWebinarReminders(env, only) {
@@ -362,16 +380,10 @@ async function runWebinarReminders(env, only) {
       if (!msg || !String(msg.body || '').trim()) continue;        // no copy written yet
       const regs = await webRpc(env, 'due', { webinar_id: w.id, step: s.step, limit: 100 });
       for (const r of (Array.isArray(regs) ? regs : [])) {
-        if (!r.ghl_id) { await webRpc(env, 'mark', { id: r.id, step: s.step }); continue; }
         try {
-          await ghl(env, 'POST', '/conversations/messages', {
-            type: 'Email', contactId: r.ghl_id,
-            subject: fillMerge(msg.subject || w.title, r, w),
-            html: mailHtml(fillMerge(msg.body, r, w)),
-            emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
-          });
+          const sent = await sendWebinarStep(env, w, r, s.step);
           await webRpc(env, 'mark', { id: r.id, step: s.step });
-          out.push(`${w.id}/${s.step} -> ${r.email}`);
+          if (sent) out.push(`${w.id}/${s.step} -> ${r.email}`);
         } catch (e) { out.push(`${w.id}/${s.step} FAILED ${r.email}: ${e.message}`); }
       }
     }
@@ -1355,11 +1367,21 @@ export default {
         cid = (o && o.contact && o.contact.id) || '';
       } catch (e) {}
 
-      await webRpc(env, 'register', {
+      const row = await webRpc(env, 'register', {
         webinar_id: key, email, name, phone, instagram,
         sms_ok: false, join_url: joinUrl, ghl_id: cid,
       });
       await logFunnel(env, 'funnel_log_optin', { email, list: `webinar-${key}` });
+
+      // Confirmation, straight away — nothing else sends one now.
+      const reg = { name, email, phone, ghl_id: cid, join_url: joinUrl };
+      const confirm = (async () => {
+        try {
+          const sent = await sendWebinarStep(env, w, reg, 'confirm');
+          if (sent && row && row.id) await webRpc(env, 'mark', { id: row.id, step: 'confirm' });
+        } catch (e) {}
+      })();
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(confirm); else await confirm;
 
       return json({ success: true, contactId: cid || null, joinUrl: joinUrl || null });
     }
