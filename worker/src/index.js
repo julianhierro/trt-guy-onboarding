@@ -298,6 +298,19 @@ function classifyBased(based){
   const qualified = QUALIFIED.indexOf(key) !== -1 || QUALIFIED.indexOf(country.toLowerCase()) !== -1 || QUALIFIED.some(k => key.includes(k));
   return { country: country || s, qualified };
 }
+// Webinar registrants live in tg_webinar_api — their own SECURITY DEFINER
+// function, same token as the rest.
+async function webRpc(env, op, payload = {}) {
+  const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/tg_webinar_api`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_KEY, Authorization: `Bearer ${env.SUPABASE_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tok: env.TG_DB_TOKEN, op, payload }),
+  });
+  const txt = await r.text();
+  if (!r.ok) throw new Error(`webinar db ${op} failed (${r.status}): ${txt.slice(0, 160)}`);
+  try { return JSON.parse(txt); } catch (e) { return null; }
+}
+
 async function logFunnel(env, op, payload){ try { await rpc(env, op, payload); } catch (e) {} }
 
 // Check-in tracker (daily logs, weekly check-ins, weekly targets) lives in tg_logs,
@@ -1207,6 +1220,65 @@ export default {
                     maxDownloads: prod.maxDownloads, days: prod.days,
                     pixel: (testMode || prod.noPixel) ? null
                       : { eventId, value: expected / 100, currency: prod.currency.toUpperCase(), contentName: prod.name } });
+    }
+
+    // Webinar registration. The page is ours; Demio only hosts the room, so we
+    // hand the registration on to Demio to get the registrant their join link,
+    // keep our own copy, and run the reminders off our own table.
+    if (url.pathname === '/webinar-register') {
+      if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+      if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ error: 'storage not configured' }, 503);
+      const d = await request.json().catch(() => ({}));
+      const email = (d.email || '').toString().trim().toLowerCase();
+      const name = (d.name || '').toString().trim();
+      const phone = (d.phone || '').toString().trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'A valid email is required' }, 400);
+      if (!name) return json({ error: 'Your first name is required' }, 400);
+
+      const key = (d.webinar || 'trt-oct').toString();
+      let w = null;
+      try { w = await webRpc(env, 'webinar_get', { id: key }); } catch (e) {}
+      if (!w || !w.id) return json({ error: 'That webinar is not open for registration' }, 404);
+
+      // Pass it through to Demio exactly as their own form does. A redirect back
+      // to /ref/ means Demio rejected it, so we keep the shared room link instead.
+      let joinUrl = '';
+      if (w.demio_event) {
+        try {
+          const r = await fetch(`https://my.demio.com/reg/${w.demio_event}`, {
+            method: 'POST', redirect: 'manual',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              name, email, gdpr: 'False', event_date_id: w.demio_date || '',
+              'demio-country': 'US', referral_url: '',
+            }).toString(),
+          });
+          const loc = r.headers.get('location') || '';
+          if (loc && !/\/ref\//.test(loc)) joinUrl = loc;
+        } catch (e) {}
+      }
+      if (!joinUrl) joinUrl = w.join_url || '';
+
+      // GoHighLevel keeps the contact; the tag is what any GHL-side automation hangs off.
+      let cid = '';
+      try {
+        const up = await ghl(env, 'POST', '/contacts/upsert', {
+          locationId: env.LOCATION_ID,
+          email, firstName: name.split(/\s+/)[0], phone,
+          source: (d.source || '').toString() || 'Webinar Registration',
+          tags: ['trt-guy', 'webinar', `webinar-${key}`],
+        });
+        const o = await up.json();
+        cid = (o && o.contact && o.contact.id) || '';
+      } catch (e) {}
+
+      await webRpc(env, 'register', {
+        webinar_id: key, email, name, phone,
+        sms_ok: !!phone, join_url: joinUrl, ghl_id: cid,
+      });
+      await logFunnel(env, 'funnel_log_optin', { email, list: `webinar-${key}` });
+
+      return json({ success: true, contactId: cid || null, joinUrl: joinUrl || null });
     }
 
     if (url.pathname === '/optin') {
