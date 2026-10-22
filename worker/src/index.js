@@ -311,6 +311,57 @@ async function webRpc(env, op, payload = {}) {
   try { return JSON.parse(txt); } catch (e) { return null; }
 }
 
+// ── Add to calendar ──────────────────────────────────────────────────────────
+// Built from the webinar row, so the time, title and room link are always
+// whatever is current — nothing to re-upload when a detail changes.
+const icsEsc = t => String(t || '').replace(/[\\;,]/g, m => '\\' + m).replace(/\r?\n/g, '\\n');
+const icsStamp = d => new Date(d).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+
+function webinarIcs(w, origin) {
+  const start = new Date(w.starts_at);
+  const end = new Date(start.getTime() + 90 * 60000);          // 90 minutes, adjust when you know
+  const link = w.join_url || '';
+  const body = [
+    w.title || '',
+    link ? `Join: ${link}` : '',
+    `Registration: ${origin}/webinar/`,
+  ].filter(Boolean).join('\n');
+
+  // Folded at 74 chars because some calendar clients still enforce the limit.
+  const fold = l => l.match(/.{1,74}/g).join('\r\n ');
+  return [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//TRT Guy//Webinar//EN', 'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:webinar-${w.id}@trt-guy.com`,
+    `DTSTAMP:${icsStamp(Date.now())}`,
+    `DTSTART:${icsStamp(start)}`,
+    `DTEND:${icsStamp(end)}`,
+    fold(`SUMMARY:${icsEsc(w.title)}`),
+    fold(`DESCRIPTION:${icsEsc(body)}`),
+    link ? fold(`LOCATION:${icsEsc(link)}`) : 'LOCATION:Online',
+    link ? fold(`URL:${icsEsc(link)}`) : '',
+    'STATUS:CONFIRMED',
+    // Their own calendar nudges them, on top of our emails.
+    'BEGIN:VALARM', 'TRIGGER:-P1D', 'ACTION:DISPLAY', fold(`DESCRIPTION:${icsEsc(w.title)} is tomorrow`), 'END:VALARM',
+    'BEGIN:VALARM', 'TRIGGER:-PT10M', 'ACTION:DISPLAY', fold(`DESCRIPTION:${icsEsc(w.title)} starts in 10 minutes`), 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ].filter(Boolean).join('\r\n');
+}
+
+function googleCalUrl(w, origin) {
+  const start = new Date(w.starts_at);
+  const end = new Date(start.getTime() + 90 * 60000);
+  const q = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: w.title || '',
+    dates: `${icsStamp(start)}/${icsStamp(end)}`,
+    details: [w.join_url ? `Join: ${w.join_url}` : '', `Registration: ${origin}/webinar/`].filter(Boolean).join('\n'),
+    location: w.join_url || 'Online',
+  });
+  return 'https://calendar.google.com/calendar/render?' + q.toString();
+}
+
 // ── Webinar reminders ────────────────────────────────────────────────────────
 // Steps are minutes relative to the start (negative = before). A step only ever
 // goes out if Julian has written copy for it, and `sent` on the row makes every
@@ -333,6 +384,8 @@ function fillMerge(text, reg, w) {
     title: w.title || '',
     date: fmt({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }),
     time: when ? fmt({ hour: 'numeric', minute: '2-digit' }) + ' ET' : '',
+    calendar: `https://trt-guy.com/webinar/add-to-calendar/?w=${w.id}`,
+    google_calendar: googleCalUrl(w, 'https://trt-guy.com'),
   };
   let out = String(text || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => (k in map ? map[k] : m));
   // Until there is a room link, a line that was only there to hold it just goes.
@@ -1311,6 +1364,24 @@ export default {
     // Webinar registration. The page is ours; Demio only hosts the room, so we
     // hand the registration on to Demio to get the registrant their join link,
     // keep our own copy, and run the reminders off our own table.
+    // The .ics itself, and a short redirect for Google Calendar.
+    if (url.pathname === '/webinar.ics' || url.pathname === '/webinar-cal') {
+      if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ error: 'storage not configured' }, 503);
+      let w = null;
+      try { w = await webRpc(env, 'webinar_get', { id: url.searchParams.get('w') || 'trt-oct' }); } catch (e) {}
+      if (!w || !w.id || !w.starts_at) return json({ error: 'No such webinar' }, 404);
+      if (url.pathname === '/webinar-cal') {
+        return new Response(null, { status: 302, headers: {
+          Location: googleCalUrl(w, 'https://trt-guy.com'), 'Access-Control-Allow-Origin': '*' } });
+      }
+      return new Response(webinarIcs(w, 'https://trt-guy.com'), { headers: {
+        'Content-Type': 'text/calendar; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${w.id}.ics"`,
+        'Cache-Control': 'no-cache',
+        'Access-Control-Allow-Origin': '*',
+      } });
+    }
+
     // Fire the reminder sweep by hand (same code the cron runs).
     if (url.pathname === '/webinar-run') {
       if (url.searchParams.get('key') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
