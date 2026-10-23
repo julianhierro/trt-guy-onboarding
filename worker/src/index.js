@@ -320,7 +320,10 @@ const icsStamp = d => new Date(d).toISOString().replace(/[-:]/g, '').replace(/\.
 function webinarIcs(w, origin) {
   const start = new Date(w.starts_at);
   const end = new Date(start.getTime() + 90 * 60000);          // 90 minutes, adjust when you know
-  const link = w.join_url || '';
+  // Not the room link itself: a saved calendar entry is a one-time copy and
+  // never re-syncs, so the invite carries a permanent address that forwards to
+  // whatever the room is on the day.
+  const link = `${origin}/webinar/join/`;
   const body = [
     w.title || '',
     link ? `Join: ${link}` : '',
@@ -352,12 +355,13 @@ function webinarIcs(w, origin) {
 function googleCalUrl(w, origin) {
   const start = new Date(w.starts_at);
   const end = new Date(start.getTime() + 90 * 60000);
+  const link = `${origin}/webinar/join/`;
   const q = new URLSearchParams({
     action: 'TEMPLATE',
     text: w.title || '',
     dates: `${icsStamp(start)}/${icsStamp(end)}`,
-    details: [w.join_url ? `Join: ${w.join_url}` : '', `Registration: ${origin}/webinar/`].filter(Boolean).join('\n'),
-    location: w.join_url || 'Online',
+    details: `Join: ${link}`,
+    location: link,
   });
   return 'https://calendar.google.com/calendar/render?' + q.toString();
 }
@@ -1364,6 +1368,15 @@ export default {
     // Webinar registration. The page is ours; Demio only hosts the room, so we
     // hand the registration on to Demio to get the registrant their join link,
     // keep our own copy, and run the reminders off our own table.
+    // The address that lives in every invite. Forwards to whatever the room is;
+    // before there is one, it sends them back to the event page.
+    if (url.pathname === '/webinar-join') {
+      let w = null;
+      try { w = await webRpc(env, 'webinar_get', { id: url.searchParams.get('w') || 'trt-oct' }); } catch (e) {}
+      const to = (w && w.join_url) || 'https://trt-guy.com/webinar/';
+      return new Response(null, { status: 302, headers: { Location: to, 'Cache-Control': 'no-store' } });
+    }
+
     // The .ics itself, and a short redirect for Google Calendar.
     if (url.pathname === '/webinar.ics' || url.pathname === '/webinar-cal') {
       if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ error: 'storage not configured' }, 503);
