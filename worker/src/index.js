@@ -191,9 +191,24 @@ function coupon(code, productKey) {
   if (new Date(c.expires).getTime() <= Date.now()) return { ok: false, reason: 'expired', expires: c.expires };
   return { ok: true, code: String(code).trim().toUpperCase(), percent: c.percent, expires: c.expires };
 }
-function priced(prod, c) {
-  if (!c || !c.ok) return prod.amount;
-  return Math.max(50, Math.round(prod.amount * (100 - c.percent) / 100));
+function priced(prod, c, base) {
+  const b = typeof base === 'number' ? base : prod.amount;
+  if (!c || !c.ok) return b;
+  return Math.max(50, Math.round(b * (100 - c.percent) / 100));
+}
+
+/* Price tests. The page buckets the visitor and sends a LETTER; the price for
+   that letter lives here, so a browser can pick which test cell it is in but
+   never what it pays. A is always the list price. Turn a test off by setting
+   active:false — everyone falls back to the product's own amount. */
+const PRICE_TESTS = {
+  'sports-trt-guide': { active: true, variants: { A: 2999, B: 1499 } },
+};
+function variantOf(productKey, prod, v) {
+  const t = PRICE_TESTS[productKey];
+  const k = String(v || '').trim().toUpperCase();
+  if (!t || !t.active || !t.variants[k]) return { variant: '', amount: prod.amount };
+  return { variant: k, amount: t.variants[k] };
 }
 
 // Download tokens live in their own SECURITY DEFINER function (tg_download_api),
@@ -1234,8 +1249,9 @@ export default {
         if (!prod) return json({ error: 'Unknown product' }, 400);
         const c = coupon(d.code, d.product);
         if (!c.ok) return json({ ok: false, reason: c.reason, expires: c.expires || null });
+        const vc = variantOf(d.product, prod, d.variant);
         return json({ ok: true, code: c.code, percent: c.percent, expires: c.expires,
-                      was: prod.amount, amount: priced(prod, c), currency: prod.currency });
+                      was: vc.amount, amount: priced(prod, c, vc.amount), currency: prod.currency });
       }
 
       if (url.pathname === '/pay-intent') {
@@ -1246,7 +1262,8 @@ export default {
         const email = (d.email || '').toString().trim();
         if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'That email does not look right' }, 400);
         const c = coupon(d.coupon, d.product);
-        const amount = priced(prod, c);
+        const v = variantOf(d.product, prod, d.variant);
+        const amount = priced(prod, c, v.amount);
         const r = await stripe('payment_intents', {
           amount: String(amount),
           currency: prod.currency,
@@ -1256,12 +1273,17 @@ export default {
           'metadata[product]': d.product,
           'metadata[email]': email,
           'metadata[name]': (d.name || '').toString().trim().slice(0, 80),
-          ...(c.ok ? { 'metadata[coupon]': c.code, 'metadata[amount]': String(amount) } : {}),
+          // What this order is allowed to pay. /pay-done checks against it, so
+          // a test cell or a coupon paying under list is still verifiable.
+          'metadata[amount]': String(amount),
+          ...(v.variant ? { 'metadata[variant]': v.variant } : {}),
+          ...(c.ok ? { 'metadata[coupon]': c.code } : {}),
         });
         const pi = await r.json();
         if (!r.ok) return json({ error: (pi.error && pi.error.message) || 'Stripe error' }, 502);
         return json({ clientSecret: pi.client_secret, amount, listAmount: prod.amount,
                       coupon: c.ok ? { code: c.code, percent: c.percent } : null,
+                      variant: v.variant || null,
                       currency: prod.currency, livemode: !!pi.livemode });
       }
 
@@ -1294,13 +1316,16 @@ export default {
 
       const email = (pi.metadata.email || pi.receipt_email || '').toString().trim();
       const name = (pi.metadata.name || '').toString().trim();
+      // Which price they bought at, so GHL can segment it later.
+      const variant = (pi.metadata && pi.metadata.variant || '').toString().toUpperCase();
+      const vTag = variant ? 'price-' + variant.toLowerCase() : null;
       const up = await ghl(env, 'POST', '/contacts/upsert', {
         locationId: env.LOCATION_ID,
         email,
         firstName: name.split(' ')[0] || '',
         lastName: name.split(' ').slice(1).join(' '),
         source: testMode ? prod.source + ' (test)' : prod.source,
-        tags: testMode ? ['trt-guy', 'test-purchase'] : prod.tags,
+        tags: (testMode ? ['trt-guy', 'test-purchase'] : prod.tags).concat(vTag && !testMode ? [vTag] : []),
       });
       const o = await up.json().catch(() => ({}));
       const contactId = o && o.contact && o.contact.id;
@@ -1361,6 +1386,7 @@ export default {
 
       return json({ success: true, contactId: contactId || null, downloads, name: prod.name,
                     maxDownloads: prod.maxDownloads, days: prod.days,
+                    variant: variant || null, amount: expected,
                     pixel: (testMode || prod.noPixel) ? null
                       : { eventId, value: expected / 100, currency: prod.currency.toUpperCase(), contentName: prod.name } });
     }
