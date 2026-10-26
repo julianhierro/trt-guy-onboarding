@@ -143,7 +143,8 @@ const json = (obj, status = 200) =>
    too: GHL already delivers off that tag. */
 const PRODUCTS = {
   'sports-trt-guide': {
-    amount: 2999,
+    // $14.99 since 2026-10-25, when the price test settled on it.
+    amount: 1499,
     currency: 'usd',
     name: 'TRT vs. Sports TRT/HRT vs. Running Steroid Cycles',
     source: 'Sports TRT Guide order',
@@ -202,7 +203,11 @@ function priced(prod, c, base) {
    never what it pays. A is always the list price. Turn a test off by setting
    active:false — everyone falls back to the product's own amount. */
 const PRICE_TESTS = {
-  'sports-trt-guide': { active: true, variants: { A: 2999, B: 1499 } },
+  // Settled 2026-10-25 on B ($14.99), which is now the product's own price.
+  // Inactive means the letter a page sends is ignored and everyone is priced
+  // off the product — so an old page still in someone's tab cannot ask for
+  // the price the test used to charge.
+  'sports-trt-guide': { active: false, variants: { A: 2999, B: 1499 } },
 };
 function variantOf(productKey, prod, v) {
   const t = PRICE_TESTS[productKey];
