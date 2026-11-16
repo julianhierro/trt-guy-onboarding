@@ -1561,7 +1561,7 @@ export default {
       if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ webinar: null });
       const w = await nextWebinar(env, url.searchParams.get('w') || '');
       if (!w || !w.id) return json({ webinar: null });
-      return json({ webinar: { id: w.id, title: w.title, starts_at: w.starts_at, has_room: !!w.join_url } });
+      return json({ webinar: { id: w.id, title: w.title, starts_at: w.starts_at, has_room: !!w.join_url, whatsapp: w.whatsapp_url || '' } });
     }
 
     // The address that lives in every invite. Forwards to whatever the room is;
