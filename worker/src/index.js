@@ -1399,6 +1399,64 @@ export default {
     // Webinar registration. The page is ours; Demio only hosts the room, so we
     // hand the registration on to Demio to get the registrant their join link,
     // keep our own copy, and run the reminders off our own table.
+    // ── Webinar command centre ───────────────────────────────────────────────
+    // Same passcode as the client manager. Everything the webinar funnel needs
+    // lives in one record, so changing the date here moves the page, the
+    // countdown, the calendar invite and every reminder at once.
+    if (url.pathname === '/webinar-admin') {
+      if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
+      if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ error: 'storage not configured' }, 503);
+
+      if (request.method === 'GET') {
+        const action = url.searchParams.get('action') || 'list';
+        if (action === 'regs') {
+          const regs = await webRpc(env, 'list', { webinar_id: url.searchParams.get('w') || '' });
+          return json({ regs: Array.isArray(regs) ? regs : [] });
+        }
+        const list = await webRpc(env, 'webinars', { active_only: false });
+        const webinars = [];
+        for (const w of (Array.isArray(list) ? list : [])) {
+          let stats = {};
+          try { stats = await webRpc(env, 'stats', { webinar_id: w.id }) || {}; } catch (e) {}
+          webinars.push({ ...w, stats });
+        }
+        return json({ webinars, steps: WEBINAR_STEPS.map(s => ({ step: s.step, at: s.at })) });
+      }
+
+      if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+      const d = await request.json().catch(() => ({}));
+
+      if (d.action === 'save') {
+        const w = d.webinar || {};
+        const id = (w.id || '').toString().trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+        if (!id) return json({ error: 'An id is required' }, 400);
+        if (!w.starts_at) return json({ error: 'A start date and time are required' }, 400);
+        const saved = await webRpc(env, 'webinar_set', {
+          id, title: (w.title || '').toString(), starts_at: w.starts_at,
+          join_url: (w.join_url || '').toString().trim(),
+          demio_event: (w.demio_event || '').toString().trim(),
+          demio_date: (w.demio_date || '').toString().trim(),
+          active: w.active !== false,
+        });
+        return json({ ok: true, webinar: saved });
+      }
+
+      if (d.action === 'message') {
+        const saved = await webRpc(env, 'message_set', {
+          id: (d.id || '').toString(), step: (d.step || '').toString(),
+          subject: (d.subject || '').toString(), body: (d.body || '').toString(),
+        });
+        return json({ ok: true, messages: saved });
+      }
+
+      if (d.action === 'run') {
+        const r = await runWebinarReminders(env, (d.id || '').toString());
+        return json(r);
+      }
+
+      return json({ error: 'unknown action' }, 400);
+    }
+
     // The address that lives in every invite. Forwards to whatever the room is;
     // before there is one, it sends them back to the event page.
     if (url.pathname === '/webinar-join') {
