@@ -1416,8 +1416,10 @@ export default {
     // Same passcode as the client manager. Everything the webinar funnel needs
     // lives in one record, so changing the date here moves the page, the
     // countdown, the calendar invite and every reminder at once.
+    // No passcode on this one, at Julian's request: the page is unlisted and
+    // noindex. It reaches webinar records only — client data stays behind
+    // MANAGER_KEY on /clients, which is untouched.
     if (url.pathname === '/webinar-admin') {
-      if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
       if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ error: 'storage not configured' }, 503);
 
       if (request.method === 'GET') {
