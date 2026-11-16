@@ -404,12 +404,14 @@ async function nextWebinar(env, id) {
 // goes out if Julian has written copy for it, and `sent` on the row makes every
 // send idempotent, so a cron that fires twice cannot double-mail anyone.
 const WEBINAR_STEPS = [
-  { step: 't48',    at: -48 * 60, grace: 10 * 60 },   // two days out
-  { step: 't24',    at: -24 * 60, grace: 10 * 60 },   // the day before
-  { step: 't5',     at: -5 * 60,  grace: 170 },       // day of — morning
-  { step: 't1',     at: -60,      grace: 45 },        // day of — last call
-  { step: 'live',   at: 0,        grace: 40 },        // day of — we are on
-  { step: 'replay', at: 180,      grace: 48 * 60 },
+  { step: 'd5',      at: -5 * 1440, grace: 180 },   // five days out
+  { step: 'd4',      at: -4 * 1440, grace: 180 },   // four days out
+  { step: 'd3',      at: -3 * 1440, grace: 180 },   // three days out
+  { step: 'd2',      at: -2 * 1440, grace: 180 },   // two days out
+  { step: 'd1',      at: -1 * 1440, grace: 180 },   // the night before
+  { step: 'morning', at: -570,      grace: 120 },   // 9am on the day of a 6:30pm start
+  { step: 'live',    at: -5,        grace: 20 },    // we are starting
+  { step: 'replay',  at: 180,       grace: 48 * 60 },
 ];
 
 // {{first_name}}, {{join_link}}, {{title}}, {{date}}, {{time}}
@@ -422,12 +424,18 @@ function fillMerge(text, reg, w) {
     title: w.title || '',
     date: fmt({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }),
     time: when ? fmt({ hour: 'numeric', minute: '2-digit' }) + ' ET' : '',
+    day: fmt({ weekday: 'long' }),
     calendar: `https://trt-guy.com/webinar/add-to-calendar/?w=${w.id}`,
     google_calendar: googleCalUrl(w, 'https://trt-guy.com'),
+    whatsapp: w.whatsapp_url || '',
   };
   let out = String(text || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (m, k) => (k in map ? map[k] : m));
   // Until there is a room link, a line that was only there to hold it just goes.
-  if (!map.join_link) out = out.split('\n').filter(l => !/\{\{\s*join_link\s*\}\}/.test(l)).join('\n');
+  for (const tag of ['join_link', 'whatsapp']) {
+    if (map[tag]) continue;
+    const re = new RegExp(`\\{\\{\\s*${tag}\\s*\\}\\}`);
+    out = out.split('\n').filter(l => !re.test(l)).join('\n');
+  }
   return out;
 }
 
@@ -488,10 +496,14 @@ async function sendWebinarStep(env, w, reg, step) {
   if (!reg.ghl_id) return false;
   const body = fillMerge(msg.body, reg, w);
   const links = reg.id ? await trackLinks(env, body, reg, step) : null;
+  const pre = fillMerge(msg.preview || '', reg, w).trim();
+  const head = pre
+    ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent">${esc(pre)}</div>`
+    : '';
   await ghl(env, 'POST', '/conversations/messages', {
     type: 'Email', contactId: reg.ghl_id,
     subject: fillMerge(msg.subject || w.title, reg, w),
-    html: mailHtml(body, links) + (reg.id ? openPixel(reg, step) : ''),
+    html: head + mailHtml(body, links) + (reg.id ? openPixel(reg, step) : ''),
     emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
   });
   return true;
@@ -1495,6 +1507,7 @@ export default {
           join_url: (w.join_url || '').toString().trim(),
           demio_event: (w.demio_event || '').toString().trim(),
           demio_date: (w.demio_date || '').toString().trim(),
+          whatsapp_url: (w.whatsapp_url || '').toString().trim(),
           active: w.active !== false,
         });
         return json({ ok: true, webinar: saved });
@@ -1503,7 +1516,8 @@ export default {
       if (d.action === 'message') {
         const saved = await webRpc(env, 'message_set', {
           id: (d.id || '').toString(), step: (d.step || '').toString(),
-          subject: (d.subject || '').toString(), body: (d.body || '').toString(),
+          subject: (d.subject || '').toString(), preview: (d.preview || '').toString(),
+          body: (d.body || '').toString(),
         });
         return json({ ok: true, messages: saved });
       }
