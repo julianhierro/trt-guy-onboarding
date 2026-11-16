@@ -404,10 +404,11 @@ async function nextWebinar(env, id) {
 // goes out if Julian has written copy for it, and `sent` on the row makes every
 // send idempotent, so a cron that fires twice cannot double-mail anyone.
 const WEBINAR_STEPS = [
-  { step: 't24',    at: -24 * 60, grace: 10 * 60 },
-  { step: 't1',     at: -60,      grace: 50 },
-  { step: 't10',    at: -10,      grace: 9 },
-  { step: 'live',   at: 0,        grace: 45 },
+  { step: 't48',    at: -48 * 60, grace: 10 * 60 },   // two days out
+  { step: 't24',    at: -24 * 60, grace: 10 * 60 },   // the day before
+  { step: 't5',     at: -5 * 60,  grace: 170 },       // day of — morning
+  { step: 't1',     at: -60,      grace: 45 },        // day of — last call
+  { step: 'live',   at: 0,        grace: 40 },        // day of — we are on
   { step: 'replay', at: 180,      grace: 48 * 60 },
 ];
 
