@@ -433,11 +433,51 @@ function fillMerge(text, reg, w) {
 
 // Julian writes plain text. Blank lines become paragraphs, single newlines
 // become breaks, and bare links are turned into real links — nothing else.
-function mailHtml(body) {
-  const link = t => t.replace(/(https?:\/\/[^\s<]+[^\s<.,:;!?)])/g, '<a href="$1" style="color:#1a5cff">$1</a>');
+function mailHtml(body, links) {
+  const link = t => t.replace(/(https?:\/\/[^\s<]+[^\s<.,:;!?)])/g, (m) => {
+    const raw = m.replace(/&amp;/g, '&');                 // esc() ran first
+    const to = (links && links.get(raw)) || raw;          // tracked, or as written
+    return `<a href="${esc(to)}" style="color:#1a5cff">${m}</a>`;
+  });
   const paras = String(body).trim().split(/\n{2,}/)
     .map(p => `<p style="margin:0 0 16px">${link(esc(p)).replace(/\n/g, '<br>')}</p>`).join('');
   return `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.6;color:#0b0d10">${paras}</div>`;
+}
+
+// ── Open and click tracking ──────────────────────────────────────────────────
+// Every reminder carries an invisible pixel (an open) and sends its links
+// through a redirect (a click). Both are stamped per registrant per step, so
+// the Command Center can show sent / opened / clicked for each of the seven.
+// Opens are soft: Apple Mail pre-loads images whether or not anyone looked,
+// and a reader with images off never registers. Clicks are the honest number.
+const TRACK_ORIGIN = 'https://trt-guy-onboarding.julianhierro.workers.dev';
+const PIXEL_B64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+// The destination is signed, so the redirect can never be pointed somewhere
+// we did not send it — a tampered link lands on the sign-up page instead.
+async function trackSig(env, s) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(env.TG_DB_TOKEN || 'tg'),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = await crypto.subtle.sign('HMAC', key, enc.encode(s));
+  return [...new Uint8Array(mac)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+}
+
+async function trackLinks(env, text, reg, step) {
+  const map = new Map();
+  const urls = [...new Set(String(text).match(/https?:\/\/[^\s<]+[^\s<.,:;!?)]/g) || [])];
+  for (const u of urls) {
+    const k = await trackSig(env, u);
+    map.set(u, `${TRACK_ORIGIN}/webinar-click?r=${encodeURIComponent(reg.id)}` +
+               `&s=${encodeURIComponent(step)}&k=${k}&u=${encodeURIComponent(u)}`);
+  }
+  return map;
+}
+
+function openPixel(reg, step) {
+  return `<img src="${TRACK_ORIGIN}/webinar-open?r=${encodeURIComponent(reg.id)}` +
+         `&s=${encodeURIComponent(step)}" width="1" height="1" alt="" ` +
+         `style="display:block;width:1px;height:1px;border:0">`;
 }
 
 // Sends one step to one registrant. Returns false when there is no copy for
@@ -446,10 +486,12 @@ async function sendWebinarStep(env, w, reg, step) {
   const msg = (w.messages || {})[step];
   if (!msg || !String(msg.body || '').trim()) return false;
   if (!reg.ghl_id) return false;
+  const body = fillMerge(msg.body, reg, w);
+  const links = reg.id ? await trackLinks(env, body, reg, step) : null;
   await ghl(env, 'POST', '/conversations/messages', {
     type: 'Email', contactId: reg.ghl_id,
     subject: fillMerge(msg.subject || w.title, reg, w),
-    html: mailHtml(fillMerge(msg.body, reg, w)),
+    html: mailHtml(body, links) + (reg.id ? openPixel(reg, step) : ''),
     emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
   });
   return true;
@@ -1432,9 +1474,10 @@ export default {
         const list = await webRpc(env, 'webinars', { active_only: false });
         const webinars = [];
         for (const w of (Array.isArray(list) ? list : [])) {
-          let stats = {};
+          let stats = {}, step_stats = {};
           try { stats = await webRpc(env, 'stats', { webinar_id: w.id }) || {}; } catch (e) {}
-          webinars.push({ ...w, stats });
+          try { step_stats = await webRpc(env, 'step_stats', { webinar_id: w.id }) || {}; } catch (e) {}
+          webinars.push({ ...w, stats, step_stats });
         }
         return json({ webinars, steps: WEBINAR_STEPS.map(s => ({ step: s.step, at: s.at })) });
       }
@@ -1475,6 +1518,31 @@ export default {
 
     // What the sign-up page reads so the date, the countdown and the form all
     // follow whatever is set in the command centre.
+    // The pixel. Always answers with the gif, whatever the parameters say, so
+    // a mangled link can never show up as a broken image in someone's inbox.
+    if (url.pathname === '/webinar-open') {
+      const r = url.searchParams.get('r') || '', st = url.searchParams.get('s') || '';
+      if (r && st) { try { await webRpc(env, 'track', { id: r, step: st, kind: 'open' }); } catch (e) {} }
+      const bin = Uint8Array.from(atob(PIXEL_B64), c => c.charCodeAt(0));
+      return new Response(bin, { headers: {
+        'Content-Type': 'image/gif',
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+        'Access-Control-Allow-Origin': '*',
+      } });
+    }
+
+    // The click redirect. An unsigned or edited destination is not followed.
+    if (url.pathname === '/webinar-click') {
+      const r = url.searchParams.get('r') || '', st = url.searchParams.get('s') || '';
+      const u = url.searchParams.get('u') || '', k = url.searchParams.get('k') || '';
+      let to = 'https://trt-guy.com/webinar/';
+      if (u && k && (await trackSig(env, u)) === k) {
+        to = u;
+        if (r && st) { try { await webRpc(env, 'track', { id: r, step: st, kind: 'click' }); } catch (e) {} }
+      }
+      return new Response(null, { status: 302, headers: { Location: to, 'Cache-Control': 'no-store' } });
+    }
+
     if (url.pathname === '/webinar-next') {
       if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ webinar: null });
       const w = await nextWebinar(env, url.searchParams.get('w') || '');
@@ -1569,7 +1637,7 @@ export default {
       await logFunnel(env, 'funnel_log_optin', { email, list: `webinar-${key}` });
 
       // Confirmation, straight away — nothing else sends one now.
-      const reg = { name, email, phone, ghl_id: cid, join_url: joinUrl };
+      const reg = { id: (row && row.id) || '', name, email, phone, ghl_id: cid, join_url: joinUrl };
       const confirm = (async () => {
         try {
           const sent = await sendWebinarStep(env, w, reg, 'confirm');
