@@ -530,6 +530,40 @@ async function sendWebinarStep(env, w, reg, step) {
   return true;
 }
 
+// The moment someone registers, Julian gets a line about it: who, where from,
+// and the running total. Test rows never reach here — they register through the
+// admin route, not this one.
+async function notifySignup(env, w, reg, source) {
+  const to = env.NOTIFY_EMAIL || 'julian@trt-guy.com';
+  let n = null;
+  try {
+    const st = await webRpc(env, 'stats', { webinar_id: w.id });
+    if (st && typeof st.registered === 'number') n = st.registered;
+  } catch (e) {}
+  const ir = await ghl(env, 'POST', '/contacts/upsert', {
+    locationId: env.LOCATION_ID, email: to,
+    firstName: 'TRT Guy', lastName: 'Webinar Notifications', tags: ['internal-notify'],
+  });
+  const ij = await ir.json().catch(() => ({}));
+  const nid = ij && ij.contact && ij.contact.id;
+  if (!nid) return false;
+  const rows = [
+    ['Name', reg.name || ''], ['Email', reg.email || ''],
+    ['Phone', reg.phone || '—'], ['Instagram', reg.instagram ? '@' + reg.instagram : '—'],
+    ['Came from', source || 'direct'],
+  ];
+  const html = `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.7;color:#0b0d10">` +
+    rows.map(([k, v]) => `<div><b>${esc(k)}:</b> ${esc(String(v))}</div>`).join('') +
+    (n !== null ? `<p style="margin:16px 0 0;font-size:17px"><b>${n}</b> registered for ${esc(w.title || w.id)}.</p>` : '') +
+    `</div>`;
+  const r = await ghl(env, 'POST', '/conversations/messages', {
+    type: 'Email', contactId: nid,
+    subject: `Webinar signup${n !== null ? ' #' + n : ''} — ${reg.name || reg.email}`,
+    html, emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
+  });
+  return r.ok;
+}
+
 async function runWebinarReminders(env, only) {
   if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return { skipped: 'storage not configured' };
   const list = await webRpc(env, 'webinars', {});
@@ -1735,6 +1769,9 @@ export default {
         try {
           const sent = await sendWebinarStep(env, w, reg, 'confirm');
           if (sent && row && row.id) await webRpc(env, 'mark', { id: row.id, step: 'confirm' });
+        } catch (e) {}
+        try {
+          await notifySignup(env, w, { ...reg, instagram }, (d.source || '').toString());
         } catch (e) {}
       })();
       if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(confirm); else await confirm;
