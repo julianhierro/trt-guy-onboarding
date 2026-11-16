@@ -1509,10 +1509,23 @@ export default {
           demio_date: (w.demio_date || '').toString().trim(),
           whatsapp_url: (w.whatsapp_url || '').toString().trim(),
           subhead: (w.subhead || '').toString(),
+          intro: (w.intro || '').toString(), lead: (w.lead || '').toString(),
+          outro: (w.outro || '').toString(),
           bullets: Array.isArray(w.bullets) ? w.bullets.map(b => String(b)).filter(b => b.trim()) : [],
           active: w.active !== false,
         });
         return json({ ok: true, webinar: saved });
+      }
+
+      if (d.action === 'clone') {
+        const from = (d.from || '').toString().trim();
+        const id = (d.id || '').toString().trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+        if (!from || !id) return json({ error: 'Both a source and a new id are required' }, 400);
+        if (!d.starts_at) return json({ error: 'A start date and time are required' }, 400);
+        try {
+          const made = await webRpc(env, 'webinar_clone', { from, id, starts_at: d.starts_at, join_url: (d.join_url || '').toString().trim() });
+          return json({ ok: true, webinar: made });
+        } catch (e) { return json({ error: e.message }, 400); }
       }
 
       if (d.action === 'message') {
@@ -1567,6 +1580,7 @@ export default {
         id: w.id, title: w.title, starts_at: w.starts_at, has_room: !!w.join_url,
         whatsapp: w.whatsapp_url || '', subhead: w.subhead || '',
         bullets: Array.isArray(w.bullets) ? w.bullets : [],
+        intro: w.intro || '', lead: w.lead || '', outro: w.outro || '',
       } });
     }
 
