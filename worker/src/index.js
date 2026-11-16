@@ -386,6 +386,19 @@ function googleCalUrl(w, origin) {
   return 'https://calendar.google.com/calendar/render?' + q.toString();
 }
 
+// The one the funnel should be pointing at: the soonest active webinar still
+// ahead of us, or failing that the most recent one.
+async function nextWebinar(env, id) {
+  if (id) { try { return await webRpc(env, 'webinar_get', { id }); } catch (e) { return null; } }
+  let list = [];
+  try { list = await webRpc(env, 'webinars', { active_only: true }); } catch (e) {}
+  if (!Array.isArray(list) || !list.length) return null;
+  const now = Date.now();
+  const future = list.filter(w => w.starts_at && Date.parse(w.starts_at) > now)
+                     .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at));
+  return future[0] || list[0];
+}
+
 // ── Webinar reminders ────────────────────────────────────────────────────────
 // Steps are minutes relative to the start (negative = before). A step only ever
 // goes out if Julian has written copy for it, and `sent` on the row makes every
@@ -1457,11 +1470,19 @@ export default {
       return json({ error: 'unknown action' }, 400);
     }
 
+    // What the sign-up page reads so the date, the countdown and the form all
+    // follow whatever is set in the command centre.
+    if (url.pathname === '/webinar-next') {
+      if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ webinar: null });
+      const w = await nextWebinar(env, url.searchParams.get('w') || '');
+      if (!w || !w.id) return json({ webinar: null });
+      return json({ webinar: { id: w.id, title: w.title, starts_at: w.starts_at, has_room: !!w.join_url } });
+    }
+
     // The address that lives in every invite. Forwards to whatever the room is;
     // before there is one, it sends them back to the event page.
     if (url.pathname === '/webinar-join') {
-      let w = null;
-      try { w = await webRpc(env, 'webinar_get', { id: url.searchParams.get('w') || 'trt-oct' }); } catch (e) {}
+      const w = await nextWebinar(env, url.searchParams.get('w') || '');
       const to = (w && w.join_url) || 'https://trt-guy.com/webinar/';
       return new Response(null, { status: 302, headers: { Location: to, 'Cache-Control': 'no-store' } });
     }
@@ -1469,8 +1490,7 @@ export default {
     // The .ics itself, and a short redirect for Google Calendar.
     if (url.pathname === '/webinar.ics' || url.pathname === '/webinar-cal') {
       if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ error: 'storage not configured' }, 503);
-      let w = null;
-      try { w = await webRpc(env, 'webinar_get', { id: url.searchParams.get('w') || 'trt-oct' }); } catch (e) {}
+      const w = await nextWebinar(env, url.searchParams.get('w') || '');
       if (!w || !w.id || !w.starts_at) return json({ error: 'No such webinar' }, 404);
       if (url.pathname === '/webinar-cal') {
         return new Response(null, { status: 302, headers: {
@@ -1502,10 +1522,9 @@ export default {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: 'A valid email is required' }, 400);
       if (!name) return json({ error: 'Your first name is required' }, 400);
 
-      const key = (d.webinar || 'trt-oct').toString();
-      let w = null;
-      try { w = await webRpc(env, 'webinar_get', { id: key }); } catch (e) {}
+      let w = await nextWebinar(env, (d.webinar || '').toString());
       if (!w || !w.id) return json({ error: 'That webinar is not open for registration' }, 404);
+      const key = w.id;
 
       // Pass it through to Demio exactly as their own form does. A redirect back
       // to /ref/ means Demio rejected it, so we keep the shared room link instead.
