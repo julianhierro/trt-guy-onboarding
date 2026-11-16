@@ -1508,6 +1508,8 @@ export default {
           demio_event: (w.demio_event || '').toString().trim(),
           demio_date: (w.demio_date || '').toString().trim(),
           whatsapp_url: (w.whatsapp_url || '').toString().trim(),
+          subhead: (w.subhead || '').toString(),
+          bullets: Array.isArray(w.bullets) ? w.bullets.map(b => String(b)).filter(b => b.trim()) : [],
           active: w.active !== false,
         });
         return json({ ok: true, webinar: saved });
@@ -1561,7 +1563,11 @@ export default {
       if (!env.SUPABASE_URL || !env.SUPABASE_KEY || !env.TG_DB_TOKEN) return json({ webinar: null });
       const w = await nextWebinar(env, url.searchParams.get('w') || '');
       if (!w || !w.id) return json({ webinar: null });
-      return json({ webinar: { id: w.id, title: w.title, starts_at: w.starts_at, has_room: !!w.join_url, whatsapp: w.whatsapp_url || '' } });
+      return json({ webinar: {
+        id: w.id, title: w.title, starts_at: w.starts_at, has_room: !!w.join_url,
+        whatsapp: w.whatsapp_url || '', subhead: w.subhead || '',
+        bullets: Array.isArray(w.bullets) ? w.bullets : [],
+      } });
     }
 
     // The address that lives in every invite. Forwards to whatever the room is;
