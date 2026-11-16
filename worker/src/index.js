@@ -488,6 +488,26 @@ function openPixel(reg, step) {
          `style="display:block;width:1px;height:1px;border:0">`;
 }
 
+// A calendar link under the body of every pre-webinar email. It is chrome, not
+// copy: Julian's words are untouched. Drop {{calendar}} into a body to place
+// the link in his own sentence instead and this footer steps aside.
+const CAL_STEPS = new Set(['confirm', 'd5', 'd4', 'd3', 'd2', 'd1', 'morning']);
+
+async function calendarBlock(env, w, reg, step, body) {
+  if (!CAL_STEPS.has(step) || !w.starts_at) return '';
+  const url = `https://trt-guy.com/webinar/add-to-calendar/?w=${w.id}`;
+  if (String(body || '').includes(url)) return '';        // already in his copy
+  let to = url;
+  if (reg.id) {
+    const k = await trackSig(env, url);
+    to = `${TRACK_ORIGIN}/webinar-click?r=${encodeURIComponent(reg.id)}` +
+         `&s=${encodeURIComponent(step)}&k=${k}&u=${encodeURIComponent(url)}`;
+  }
+  return `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.6;` +
+         `color:#0b0d10;margin:0 0 16px">` +
+         `<a href="${esc(to)}" style="color:#1a5cff">Add it to your calendar</a></div>`;
+}
+
 // Sends one step to one registrant. Returns false when there is no copy for
 // that step yet, which is how an unwritten message stays unsent.
 async function sendWebinarStep(env, w, reg, step) {
@@ -497,13 +517,14 @@ async function sendWebinarStep(env, w, reg, step) {
   const body = fillMerge(msg.body, reg, w);
   const links = reg.id ? await trackLinks(env, body, reg, step) : null;
   const pre = fillMerge(msg.preview || '', reg, w).trim();
+  const cal = await calendarBlock(env, w, reg, step, body);
   const head = pre
     ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent">${esc(pre)}</div>`
     : '';
   await ghl(env, 'POST', '/conversations/messages', {
     type: 'Email', contactId: reg.ghl_id,
     subject: fillMerge(msg.subject || w.title, reg, w),
-    html: head + mailHtml(body, links) + (reg.id ? openPixel(reg, step) : ''),
+    html: head + mailHtml(body, links) + cal + (reg.id ? openPixel(reg, step) : ''),
     emailFrom: (env.EMAIL_FROM || 'TRT Guy <julian@trt-guy.com>'),
   });
   return true;
