@@ -1517,6 +1517,44 @@ export default {
         return json({ ok: true, webinar: saved });
       }
 
+      // Send one email, or the whole run, to Julian's own address. The
+      // recipient is fixed to NOTIFY_EMAIL, so this route cannot be used to
+      // mail anyone else, and the test registrant is flagged so it never
+      // counts in the numbers and never receives the real sequence.
+      if (d.action === 'test') {
+        const to = env.NOTIFY_EMAIL || 'julian@trt-guy.com';
+        const w = await nextWebinar(env, (d.id || '').toString());
+        if (!w || !w.id) return json({ error: 'No such webinar' }, 404);
+
+        let cid = '';
+        try {
+          const up = await ghl(env, 'POST', '/contacts/upsert', {
+            locationId: env.LOCATION_ID, email: to, firstName: 'Julian',
+            tags: ['trt-guy', 'webinar-test'],
+          });
+          const o2 = await up.json();
+          cid = (o2 && o2.contact && o2.contact.id) || '';
+        } catch (e) {}
+        if (!cid) return json({ error: 'Could not reach the contact record' }, 502);
+
+        const row = await webRpc(env, 'register', {
+          webinar_id: w.id, email: to, name: 'Julian (test)', phone: '', instagram: '',
+          sms_ok: false, join_url: '', ghl_id: cid, is_test: true,
+        });
+        const reg = { id: (row && row.id) || '', name: 'Julian', email: to, ghl_id: cid, join_url: '' };
+
+        const wanted = (d.step && d.step !== 'all')
+          ? [d.step.toString()]
+          : ['confirm'].concat(WEBINAR_STEPS.map(x => x.step));
+        const sent = [], skipped = [];
+        for (const st of wanted) {
+          try {
+            if (await sendWebinarStep(env, w, reg, st)) sent.push(st); else skipped.push(st);
+          } catch (e) { skipped.push(st + ' (failed: ' + e.message + ')'); }
+        }
+        return json({ ok: true, to, sent, skipped });
+      }
+
       if (d.action === 'clone') {
         const from = (d.from || '').toString().trim();
         const id = (d.id || '').toString().trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
