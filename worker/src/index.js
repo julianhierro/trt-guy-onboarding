@@ -1255,8 +1255,8 @@ export default {
     }
 
     // ── "100 mg/week" DM ads call tracker (trt-guy.com/dm-ads/). All manual daily numbers. ──
+    // No passcode on this one (Julian, 2026-12-08): the page is open to anyone with the link.
     if (url.pathname === '/dm-ads') {
-      if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
       if (!env.TG_DB_TOKEN) return json({ error: 'not configured' }, 503);
       const dmRpc = async (op, payload) => {
         const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/tg_dm_api`, {
@@ -1278,7 +1278,7 @@ export default {
           const n = v => Math.max(0, +v || 0);
           return json(await dmRpc('set_day', {
             day: b.day, ad_spend: n(b.ad_spend), booked: n(b.booked), taken: n(b.taken), no_show: n(b.no_show),
-            no_close: n(b.no_close), disqualified: n(b.disqualified), notes: (b.notes || '').toString().slice(0, 500),
+            no_close: n(b.no_close), disqualified: n(b.disqualified), closed: n(b.closed), notes: (b.notes || '').toString().slice(0, 500),
           }));
         }
         return json({ error: 'method not allowed' }, 405);
