@@ -377,6 +377,131 @@ async function dmBotReply(env, history, first) {
   return { messages: type === 'training' ? [] : parsed.messages.map(String).filter(Boolean).slice(0, 3), handoff, handoff_type: type, reason: String(parsed.reason || '') };
 }
 
+// ───────────────────────── DM bot: LIVE Instagram ─────────────────────────
+// GHL workflow (Instagram inbound message) → POST /dm-bot/inbound?k=DM_BOT_HOOK_KEY.
+// The worker reads the thread itself, so it doesn't depend on GHL's payload shape.
+// Modes (tg_settings dm_bot_live): off | test (only contacts tagged dm-bot-test) | on.
+const DM_TEST_TAG = 'dm-bot-test';
+const isCoachMsg = t => /^\W*coach\W*$/i.test(String(t || '').trim());
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const dmGet = async (env, k, d) => (await rpc(env, 'setting_get', { k })) || d;
+const dmSet = (env, k, v) => rpc(env, 'setting_set', { k, v });
+
+async function dmLog(env, entry) {
+  try {
+    const log = (await dmGet(env, 'dm_bot_log', {})).items || [];
+    log.unshift({ at: new Date().toISOString(), ...entry });
+    await dmSet(env, 'dm_bot_log', { items: log.slice(0, 60) });
+  } catch (e) {}
+}
+
+async function dmThread(env, contactId) {
+  const sr = await ghl(env, 'GET', `/conversations/search?locationId=${env.LOCATION_ID}&contactId=${encodeURIComponent(contactId)}&limit=5`);
+  if (!sr.ok) throw new Error(`conversation search ${sr.status}`);
+  const convs = ((await sr.json()).conversations || []);
+  const conv = convs.find(c => /INSTAGRAM|IG/i.test(String(c.lastMessageType || c.type || ''))) || convs[0];
+  if (!conv) return null;
+  const mr = await ghl(env, 'GET', `/conversations/${conv.id}/messages?limit=60&type=TYPE_INSTAGRAM`);
+  if (!mr.ok) throw new Error(`messages ${mr.status}`);
+  const mj = await mr.json();
+  const raw = (mj.messages && mj.messages.messages) || mj.messages || [];
+  const msgs = (Array.isArray(raw) ? raw : [])
+    .map(m => ({ id: m.id, dir: m.direction, body: String(m.body || ''), at: m.dateAdded, userId: m.userId || null, source: m.source || '' }))
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  return { convId: conv.id, msgs };
+}
+
+async function dmSend(env, contactId, text) {
+  const r = await ghl(env, 'POST', '/conversations/messages', { type: 'IG', contactId, message: text });
+  const t = await r.text();
+  if (!r.ok) throw new Error(`send failed (${r.status}): ${t.slice(0, 200)}`);
+  try { return JSON.parse(t).messageId || null; } catch (e) { return null; }
+}
+
+const ghlConvLink = (env, convId) => `https://app.gohighlevel.com/v2/location/${env.LOCATION_ID}/conversations/conversations/${convId}`;
+
+// The whole decision for one contact. opts.resume = called after Julian taught an answer.
+async function dmHandle(env, contactId, opts = {}) {
+  const mode = (await dmGet(env, 'dm_bot_live', {})).mode || 'off';
+  if (mode === 'off') return { skip: 'bot is off' };
+  const cr = await ghl(env, 'GET', `/contacts/${encodeURIComponent(contactId)}`);
+  const contact = cr.ok ? ((await cr.json()).contact || {}) : {};
+  const first = contact.firstName || '';
+  if (mode === 'test' && !(contact.tags || []).map(t => String(t).toLowerCase()).includes(DM_TEST_TAG)) return { skip: 'test mode, contact not tagged' };
+
+  const th = await dmThread(env, contactId);
+  if (!th) return { skip: 'no conversation' };
+  const { convId, msgs } = th;
+  let start = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].dir === 'inbound' && isCoachMsg(msgs[i].body)) { start = i; break; }
+  if (start === -1) return { skip: 'no "Coach" message' };
+  const key = `dmbot_c_${convId}`;
+  const state = await dmGet(env, key, null) || { status: 'active', botIds: [], startId: msgs[start].id, contactId };
+  if (state.startId !== msgs[start].id) Object.assign(state, { status: 'active', botIds: [], startId: msgs[start].id, lastAnswered: null }); // a fresh "Coach" restarts the flow
+  if (!state.botIds.length && Date.now() - Date.parse(msgs[start].at) > 3 * 86400000) return { skip: '"Coach" message is older than 3 days' };
+  if (state.lockUntil && state.lockUntil > Date.now()) return { skip: 'already working on this chat' };
+  if (state.status !== 'active' && !(opts.resume && state.status === 'paused')) return { skip: `chat is ${state.status}` };
+
+  const convo = msgs.slice(start);
+  // Julian replied by hand (an outbound the bot didn't send, typed by a user) → bot steps back for good.
+  if (convo.some(m => m.dir === 'outbound' && !state.botIds.includes(m.id) && m.userId)) {
+    state.status = 'takeover'; await dmSet(env, key, state);
+    await dmLog(env, { who: first, convId, did: 'stepped back: you replied yourself' });
+    return { skip: 'Julian took over' };
+  }
+  const last = convo[convo.length - 1];
+  if (last.dir !== 'inbound') return { skip: 'last message is ours' };
+  if (state.lastAnswered === last.id) return { skip: 'already answered' };
+
+  state.status = 'active'; state.lockUntil = Date.now() + 60000; await dmSet(env, key, state);
+  const history = convo.filter(m => m.body.trim()).map(m => ({ from: m.dir === 'inbound' ? 'lead' : 'bot', text: m.body }));
+  const res = await dmBotReply(env, history, first);
+  state.lockUntil = 0;
+  if (res.error) { await dmSet(env, key, state); await dmLog(env, { who: first, convId, did: 'error: ' + res.error }); return res; }
+
+  try {
+    for (let i = 0; i < res.messages.length; i++) {
+      if (i) await sleep(1500);
+      const id = await dmSend(env, contactId, res.messages[i]);
+      if (id) state.botIds.push(id);
+    }
+  } catch (e) {
+    await dmSet(env, key, state);
+    await tgNotify(env, `⚠️ <b>DM bot couldn't send</b> to ${htmlEsc(first || 'a lead')}: ${htmlEsc(e.message)}\n${ghlConvLink(env, convId)}`);
+    await dmLog(env, { who: first, convId, did: 'send failed: ' + e.message });
+    return { error: e.message };
+  }
+  if (res.messages.length || res.handoff_type === 'julian') state.lastAnswered = last.id;
+
+  if (res.handoff_type === 'training') {
+    const pend = (await dmGet(env, 'dm_bot_pending', {})).items || [];
+    const item = { id: crypto.randomUUID(), when: last.body.slice(0, 500), reason: res.reason, first, history, source: 'live', convId, contactId, at: new Date().toISOString() };
+    await dmSet(env, 'dm_bot_pending', { items: [...pend, item].slice(-100) });
+    state.status = 'paused'; state.pendingId = item.id;
+    await tgNotify(env, `🧠 <b>DM bot needs training</b>\n\n<b>${htmlEsc(first || 'Lead')}:</b> "${htmlEsc(item.when)}"\n${htmlEsc(res.reason)}\n\nThe chat is paused until you teach it.\n👉 Teach it: https://trt-guy.com/dm-bot-test/?teach=${item.id}`);
+    await dmLog(env, { who: first, convId, did: 'paused, asked you for training' });
+  } else if (res.handoff_type === 'julian') {
+    state.status = 'handoff';
+    await tgNotify(env, `🙋 <b>DM bot handed a lead to you</b>\n\n<b>${htmlEsc(first || 'Lead')}:</b> "${htmlEsc(last.body.slice(0, 300))}"\n${htmlEsc(res.reason)}\n\n👉 Reply in GoHighLevel: ${ghlConvLink(env, convId)}`);
+    await dmLog(env, { who: first, convId, did: 'handed to you' });
+  } else {
+    await dmLog(env, { who: first, convId, did: `replied (${res.messages.length})`, text: res.messages.join(' / ').slice(0, 200) });
+  }
+  await dmSet(env, key, state);
+  return { ok: true, sent: res.messages.length, handoff: res.handoff_type || '' };
+}
+
+// After Julian teaches a live paused question: unpause and answer the waiting lead.
+async function dmResume(env, pendingItem) {
+  if (!pendingItem || pendingItem.source !== 'live') return;
+  const key = `dmbot_c_${pendingItem.convId}`;
+  const state = await dmGet(env, key, null);
+  if (!state || state.status !== 'paused' || state.pendingId !== pendingItem.id) return;
+  state.pendingId = null; await dmSet(env, key, state);
+  const r = await dmHandle(env, pendingItem.contactId, { resume: true });
+  if (r.error || r.skip) await tgNotify(env, `ℹ️ Taught answer saved, but the bot didn't message ${htmlEsc(pendingItem.first || 'the lead')}: ${htmlEsc(r.error || r.skip)}`);
+}
+
 async function rpc(env, op, payload = {}) {
   const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/tg_client_api`, {
     method: 'POST',
@@ -1339,6 +1464,20 @@ export default {
     }
 
     // ── "100 mg/week" DM ads call tracker (trt-guy.com/dm-ads/). All manual daily numbers. ──
+    // ── DM bot: live inbound from the GHL workflow. Answers fast, works in the background.
+    if (url.pathname === '/dm-bot/inbound' && request.method === 'POST') {
+      if (!env.DM_BOT_HOOK_KEY || url.searchParams.get('k') !== env.DM_BOT_HOOK_KEY) return json({ error: 'unauthorized' }, 401);
+      const body = await request.json().catch(() => ({}));
+      const contactId = body.contact_id || body.contactId || (body.contact && body.contact.id) || (body.customData && (body.customData.contact_id || body.customData.contactId)) || '';
+      if (!contactId) return json({ ok: false, reason: 'no contact id' });
+      ctx.waitUntil((async () => {
+        await sleep(6000 + Math.floor(Math.random() * 3000)); // let quick double-texts land first
+        try { const r = await dmHandle(env, contactId); if (r.skip && !/off|not tagged|no "Coach"/.test(r.skip)) await dmLog(env, { convId: '', did: 'skipped: ' + r.skip }); }
+        catch (e) { await dmLog(env, { did: 'error: ' + e.message }); }
+      })());
+      return json({ ok: true });
+    }
+
     // ── DM bot: script storage + test chat. Script lives in tg_settings 'dm_bot_script'
     //    (NOT in this public repo). Manager passcode on every action.
     if (url.pathname === '/dm-bot' && request.method === 'POST') {
@@ -1367,7 +1506,9 @@ export default {
           await rpc(env, 'setting_set', { k: 'dm_bot_taught', v: { items: next.slice(0, 200) } });
           if (b.pendingId) {
             const pend = ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [];
+            const was = pend.find(t => t.id === b.pendingId);
             await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: pend.filter(t => t.id !== b.pendingId) } });
+            if (was && was.source === 'live') ctx.waitUntil(dmResume(env, was).catch(() => {}));
           }
           return json({ ok: true, items: next });
         }
@@ -1386,6 +1527,15 @@ export default {
             res.notified = await tgNotify(env, `🧠 <b>DM bot needs training</b> (test chat)\n\n<b>${htmlEsc(item.first || 'Lead')}:</b> "${htmlEsc(item.when)}"\n${htmlEsc(res.reason)}\n\n👉 Teach it: https://trt-guy.com/dm-bot-test/?teach=${item.id}`);
           }
           return json(res);
+        }
+        if (b.action === 'live_get') {
+          return json({ mode: (await dmGet(env, 'dm_bot_live', {})).mode || 'off', log: (await dmGet(env, 'dm_bot_log', {})).items || [], hook: !!env.DM_BOT_HOOK_KEY, telegram: !!env.TELEGRAM_BOT_TOKEN });
+        }
+        if (b.action === 'live_set') {
+          const mode = ['off', 'test', 'on'].includes(b.mode) ? b.mode : 'off';
+          await dmSet(env, 'dm_bot_live', { mode, updatedAt: new Date().toISOString() });
+          await dmLog(env, { did: `switched to ${mode.toUpperCase()}` });
+          return json({ ok: true, mode });
         }
         if (b.action === 'tg_test') {
           return json({ ok: await tgNotify(env, '✅ <b>DM bot</b> can reach you on Telegram. Training requests will show up here.'), configured: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) });
