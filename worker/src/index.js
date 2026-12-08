@@ -1469,10 +1469,11 @@ export default {
       if (!env.DM_BOT_HOOK_KEY || url.searchParams.get('k') !== env.DM_BOT_HOOK_KEY) return json({ error: 'unauthorized' }, 401);
       const body = await request.json().catch(() => ({}));
       const contactId = body.contact_id || body.contactId || (body.contact && body.contact.id) || (body.customData && (body.customData.contact_id || body.customData.contactId)) || '';
-      if (!contactId) return json({ ok: false, reason: 'no contact id' });
+      if (!contactId) { ctx.waitUntil(dmLog(env, { did: 'webhook hit with no contact id', text: Object.keys(body).slice(0, 15).join(', ') })); return json({ ok: false, reason: 'no contact id' }); }
       ctx.waitUntil((async () => {
+        await dmLog(env, { who: [body.first_name, body.last_name].filter(Boolean).join(' ') || '', did: 'webhook received from GHL' });
         await sleep(6000 + Math.floor(Math.random() * 3000)); // let quick double-texts land first
-        try { const r = await dmHandle(env, contactId); if (r.skip && !/off|not tagged|no "Coach"/.test(r.skip)) await dmLog(env, { convId: '', did: 'skipped: ' + r.skip }); }
+        try { const r = await dmHandle(env, contactId); if (r.skip) await dmLog(env, { convId: '', did: 'skipped: ' + r.skip }); }
         catch (e) { await dmLog(env, { did: 'error: ' + e.message }); }
       })());
       return json({ ok: true });
