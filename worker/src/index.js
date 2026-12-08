@@ -1255,6 +1255,36 @@ export default {
     }
 
     // ── "100 mg/week" DM ads call tracker (trt-guy.com/dm-ads/). All manual daily numbers. ──
+    // ── DM bot groundwork: read past Instagram DMs (manager passcode) so the bot's script
+    //    can be built from Julian's own replies. Read-only.
+    if (url.pathname === '/dm-bot' && request.method === 'GET') {
+      if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
+      try {
+        const out = [];
+        let after = url.searchParams.get('after') || '';
+        const want = Math.min(+url.searchParams.get('n') || 40, 100);
+        for (let page = 0; page < 5 && out.length < want; page++) {
+          const p = new URLSearchParams({ locationId: env.LOCATION_ID, limit: '50', sortBy: 'last_message_date', sort: 'desc', lastMessageType: 'TYPE_INSTAGRAM' });
+          if (after) p.set('startAfterDate', after);
+          const r = await ghl(env, 'GET', `/conversations/search?${p}`);
+          if (!r.ok) return json({ error: `GHL search failed (${r.status})`, details: (await r.text()).slice(0, 300) }, 502);
+          const j = await r.json();
+          const convs = j.conversations || [];
+          if (!convs.length) break;
+          for (const c of convs) {
+            if (out.length >= want) break;
+            const m = await ghl(env, 'GET', `/conversations/${c.id}/messages?limit=60&type=TYPE_INSTAGRAM`);
+            const mj = m.ok ? await m.json() : {};
+            const msgs = ((mj.messages && mj.messages.messages) || mj.messages || []);
+            out.push({ id: c.id, name: c.fullName || c.contactName || '', messages: (Array.isArray(msgs) ? msgs : []).map(x => ({ dir: x.direction, at: x.dateAdded, body: x.body || '' })).reverse() });
+          }
+          after = String((convs[convs.length - 1].sort || [])[0] || convs[convs.length - 1].lastMessageDate || '');
+          if (!after) break;
+        }
+        return json({ count: out.length, next: after, conversations: out });
+      } catch (e) { return json({ error: e.message }, 500); }
+    }
+
     // No passcode on this one (Julian, 2026-12-08): the page is open to anyone with the link.
     if (url.pathname === '/dm-ads') {
       if (!env.TG_DB_TOKEN) return json({ error: 'not configured' }, 503);
