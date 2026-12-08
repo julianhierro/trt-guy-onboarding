@@ -314,6 +314,9 @@ async function dmBotReply(env, history, first) {
   const s = await rpc(env, 'setting_get', { k: 'dm_bot_script' });
   const script = (s && s.text) || '';
   if (!script) return { error: 'No script saved yet' };
+  const taught = ((await rpc(env, 'setting_get', { k: 'dm_bot_taught' })) || {}).items || [];
+  const taughtText = taught.length ? '\n\nTAUGHT ANSWERS (Julian taught these himself; they are his exact wording and come AFTER the script, so if one matches the situation, use it word for word. The HARD RULES above still win over these):\n' +
+    taught.map((t, i) => `${i + 1}. When the lead says something like: "${t.when}"\n   Reply with: ${(t.reply || []).map(r => `"${r}"`).join(' then ')}\n   Then: ${t.then === 'handoff' ? 'hand off to Julian (handoff: true)' : 'keep going with the script'}`).join('\n') : '';
   // Claude needs alternating turns starting with the lead: merge consecutive same-side lines.
   const groups = [];
   for (const h of history) {
@@ -335,7 +338,7 @@ async function dmBotReply(env, history, first) {
     body: JSON.stringify({
       model: 'claude-sonnet-5-5',
       max_tokens: 600,
-      system: `${DM_BOT_RULES}\n\nLead's first name: ${first || '(unknown, use "brother")'}\n\nSCRIPT:\n${script}`,
+      system: `${DM_BOT_RULES}\n\nLead's first name: ${first || '(unknown, use "brother")'}\n\nSCRIPT:\n${script}${taughtText}`,
       messages: turns,
     }),
   });
@@ -1324,6 +1327,24 @@ export default {
         if (b.action === 'script_set') {
           await rpc(env, 'setting_set', { k: 'dm_bot_script', v: { text: String(b.text || ''), updatedAt: new Date().toISOString() } });
           return json({ ok: true });
+        }
+        if (b.action === 'taught_list') {
+          return json({ items: ((await rpc(env, 'setting_get', { k: 'dm_bot_taught' })) || {}).items || [] });
+        }
+        if (b.action === 'taught_save' || b.action === 'taught_delete') {
+          const items = ((await rpc(env, 'setting_get', { k: 'dm_bot_taught' })) || {}).items || [];
+          let next = items;
+          if (b.action === 'taught_delete') next = items.filter(t => t.id !== b.id);
+          else {
+            const t = b.item || {};
+            const reply = (Array.isArray(t.reply) ? t.reply : [t.reply]).map(x => String(x || '').trim().slice(0, 1000)).filter(Boolean).slice(0, 4);
+            const when = String(t.when || '').trim().slice(0, 500);
+            if (!when || !reply.length) return json({ error: 'Need both what the lead says and your reply' }, 400);
+            const clean = { id: t.id || crypto.randomUUID(), when, reply, then: t.then === 'handoff' ? 'handoff' : 'continue', updatedAt: new Date().toISOString() };
+            next = items.some(x => x.id === clean.id) ? items.map(x => x.id === clean.id ? clean : x) : [...items, clean];
+          }
+          await rpc(env, 'setting_set', { k: 'dm_bot_taught', v: { items: next.slice(0, 200) } });
+          return json({ ok: true, items: next });
         }
         if (b.action === 'script_get') {
           return json({ script: await rpc(env, 'setting_get', { k: 'dm_bot_script' }) });
