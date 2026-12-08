@@ -308,26 +308,11 @@ HARD RULES
   * "training": the lead said something the script and the taught answers do not cover, and you would have to invent an answer. Do NOT guess. Set handoff: true, handoff_type: "training", messages: [] (send nothing), and in reason say in one line what Julian needs to teach you.
 - When handing off for anything other than the dosing line, send no message (empty messages array).
 - NEVER invent a line. If what you need to say next isn't in the SCRIPT or the TAUGHT ANSWERS, pause with handoff_type "training" instead.
-- Booking: only offer times from OPEN TIMES (Eastern). Say them the way the script does (e.g. "Wednesday at 11:30 am"). Never offer a time that isn't listed. When the lead has picked one of the offered times AND given an email, fill "book" with that exact start value from OPEN TIMES, their name and email, ONLY on the turn where you send the confirmation line. If you already sent "just sent a confirmation email" earlier in the chat, the call is booked: "book" stays null from then on.
+- Booking: never offer times or dates yourself. Booking happens on the calendar link in the script.
 
 OUTPUT: reply with ONLY a JSON object, no other text:
-{"messages": ["..."], "handoff": false, "handoff_type": "", "reason": "short note for Julian, empty if no handoff", "book": null}
-("book" when booking: {"start": "<exact start from OPEN TIMES>", "name": "...", "email": "..."})`;
+{"messages": ["..."], "handoff": false, "handoff_type": "", "reason": "short note for Julian, empty if no handoff"}`;
 
-// Open consult slots for the next `days` days, Eastern time, from the GHL calendar.
-async function dmBotSlots(env, days = 2) {
-  if (!env.DM_BOT_CALENDAR_ID) return [];
-  try {
-    const start = Date.now(), end = start + days * 86400000;
-    const r = await ghl(env, 'GET', `/calendars/${env.DM_BOT_CALENDAR_ID}/free-slots?startDate=${start}&endDate=${end}&timezone=America/New_York`);
-    if (!r.ok) return [];
-    const j = await r.json();
-    const out = [];
-    for (const [k, v] of Object.entries(j)) if (v && Array.isArray(v.slots)) out.push(...v.slots);
-    return out.filter(x => Date.parse(x) > Date.now() + 2 * 3600000).slice(0, 40); // at least 2h out
-  } catch (e) { return []; }
-}
-const etLabel = iso => new Date(iso).toLocaleString('en-US', { timeZone: 'America/New_York', weekday: 'long', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 // Telegram ping to Julian (DM bot needs training / handoffs). Never throws.
 async function tgNotify(env, text) {
@@ -365,16 +350,13 @@ async function dmBotReply(env, history, first) {
   }));
   if (!turns.length || turns[0].role !== 'user') return { error: 'Conversation must start with the lead' };
   if (turns[turns.length - 1].role !== 'user') return { messages: [], handoff: false, reason: 'waiting for the lead' };
-  const slots = await dmBotSlots(env, 2);
-  const nowEt = new Date().toLocaleString('en-US', { timeZone: 'America/New_York', weekday: 'long', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-  const slotText = slots.length ? slots.map(x => `- ${etLabel(x)} ET  (start: ${x})`).join('\n') : '(none available, pause with handoff_type "training" if you need to offer times)';
   const r = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({
       model: 'claude-sonnet-5-5',
       max_tokens: 2000,
-      system: `${DM_BOT_RULES}\n\nLead's first name: ${first || '(unknown, use "brother")'}\n\nSCRIPT:\n${script}${taughtText}\n\nNOW: ${nowEt} ET\nOPEN TIMES (next 2 days, Eastern):\n${slotText}`,
+      system: `${DM_BOT_RULES}\n\nLead's first name: ${first || '(unknown, use "brother")'}\n\nSCRIPT:\n${script}${taughtText}`,
       messages: turns,
     }),
   });
@@ -392,11 +374,7 @@ async function dmBotReply(env, history, first) {
   if (!parsed || !Array.isArray(parsed.messages)) return { messages: [], handoff: true, reason: 'Bot gave an unreadable answer, so it handed off.', raw: out.slice(0, 600), stop: stopReason };
   const handoff = !!parsed.handoff;
   const type = handoff ? (parsed.handoff_type === 'training' ? 'training' : 'julian') : '';
-  let book = null;
-  if (parsed.book && parsed.book.start && slots.includes(parsed.book.start) && /@/.test(parsed.book.email || '')) {
-    book = { start: parsed.book.start, label: etLabel(parsed.book.start) + ' ET', name: String(parsed.book.name || '').slice(0, 80), email: String(parsed.book.email).trim().slice(0, 120) };
-  }
-  return { messages: type === 'training' ? [] : parsed.messages.map(String).filter(Boolean).slice(0, 3), handoff, handoff_type: type, reason: String(parsed.reason || ''), book };
+  return { messages: type === 'training' ? [] : parsed.messages.map(String).filter(Boolean).slice(0, 3), handoff, handoff_type: type, reason: String(parsed.reason || '') };
 }
 
 async function rpc(env, op, payload = {}) {
@@ -1435,7 +1413,7 @@ export default {
         const t = await r.text();
         if (!r.ok) return json({ ok: false, status: r.status, body: t.slice(0, 300) });
         const j = JSON.parse(t);
-        return json({ ok: true, calendars: (j.calendars || []).map(c => ({ id: c.id, name: c.name, active: c.isActive, type: c.calendarType, slotDuration: c.slotDuration, team: (c.teamMembers || []).length })) });
+        return json({ ok: true, calendars: (j.calendars || []).map(c => ({ id: c.id, name: c.name, active: c.isActive, type: c.calendarType, slotDuration: c.slotDuration, team: (c.teamMembers || []).length, widgetSlug: c.widgetSlug, slug: c.slug, widgetType: c.widgetType })) });
       }
       // Health check for the Anthropic key: one tiny call, reports status only (never the key).
       if (url.searchParams.get('action') === 'keycheck') {
