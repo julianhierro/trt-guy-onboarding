@@ -1254,6 +1254,37 @@ export default {
       } catch (e) { return json({ error: e.message }, 500); }
     }
 
+    // ── "100 mg/week" DM ads call tracker (trt-guy.com/dm-ads/). All manual daily numbers. ──
+    if (url.pathname === '/dm-ads') {
+      if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
+      if (!env.TG_DB_TOKEN) return json({ error: 'not configured' }, 503);
+      const dmRpc = async (op, payload) => {
+        const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/tg_dm_api`, {
+          method: 'POST',
+          headers: { apikey: env.SUPABASE_KEY, Authorization: `Bearer ${env.SUPABASE_KEY}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tok: env.TG_DB_TOKEN, op, payload }),
+        });
+        const txt = await r.text();
+        if (!r.ok) throw new Error(`db ${op} failed (${r.status}): ${txt.slice(0, 180)}`);
+        return JSON.parse(txt);
+      };
+      try {
+        if (request.method === 'GET') {
+          return json({ days: await dmRpc('get', { from: url.searchParams.get('from'), to: url.searchParams.get('to') }) });
+        }
+        if (request.method === 'POST') {
+          const b = await request.json().catch(() => ({}));
+          if (b.action !== 'set_day') return json({ error: 'unknown action' }, 400);
+          const n = v => Math.max(0, +v || 0);
+          return json(await dmRpc('set_day', {
+            day: b.day, ad_spend: n(b.ad_spend), booked: n(b.booked), taken: n(b.taken), no_show: n(b.no_show),
+            no_close: n(b.no_close), disqualified: n(b.disqualified), notes: (b.notes || '').toString().slice(0, 500),
+          }));
+        }
+        return json({ error: 'method not allowed' }, 405);
+      } catch (e) { return json({ error: e.message }, 500); }
+    }
+
     // Audience survey (trt-guy.com/survey/) sent to the email list. Every answer
     // becomes a `survey-*` tag so broadcasts can be segmented by interest, and the
     // full Q&A is saved as a Note. The email link passes ?cid={{contact.id}} so the
