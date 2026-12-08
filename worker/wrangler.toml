@@ -18,6 +18,8 @@ META_PIXEL_ID = "1112141834609992"
 NOTIFY_EMAIL = "julian@trt-guy.com"
 # DM bot pings go to Julian's private Telegram chat. Bot token is a secret: TELEGRAM_BOT_TOKEN
 TELEGRAM_CHAT_ID = "1388316979"
+# GHL "TRT-Guy Consultation" calendar the DM bot books into
+DM_BOT_CALENDAR_ID = "TTcCYqg32M2YxO7IYPgk"
 EMAIL_FROM = "TRT Guy <julian@trt-guy.com>"
 SUPABASE_URL = "https://nmxrdxkwfuxomytthmfj.supabase.co"
 
