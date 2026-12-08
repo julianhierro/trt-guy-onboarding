@@ -1259,6 +1259,18 @@ export default {
     //    can be built from Julian's own replies. Read-only.
     if (url.pathname === '/dm-bot' && request.method === 'GET') {
       if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
+      // Health check for the Anthropic key: one tiny call, reports status only (never the key).
+      if (url.searchParams.get('action') === 'keycheck') {
+        if (!env.ANTHROPIC_API_KEY) return json({ ok: false, reason: 'ANTHROPIC_API_KEY not set' });
+        const r = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'claude-haiku-5-5', max_tokens: 5, messages: [{ role: 'user', content: 'Say ok' }] }),
+        });
+        const t = await r.text();
+        let err = ''; try { err = (JSON.parse(t).error || {}).message || ''; } catch (e) {}
+        return json({ ok: r.ok, status: r.status, reason: r.ok ? '' : err.slice(0, 200) });
+      }
       try {
         const out = [];
         let after = url.searchParams.get('after') || '';
