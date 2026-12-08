@@ -303,11 +303,14 @@ HARD RULES
 - Text like Julian: short, casual, lowercase is fine, no emojis unless the script has them, no bullet lists, no em dashes. Usually 1 message, at most 2.
 - Follow the script's steps in order. Skip a step the lead already answered. One question at a time.
 - NEVER give doses, cycles, protocols, bloodwork reads or medical advice. If asked, send Julian's "not a good idea to give you all this personal advice over a dm" line from the script and hand off.
-- Hand off (handoff: true) for anything the script says to hand off, or anything the script doesn't cover. When handing off for a non-medical reason, send no message (empty messages array) so Julian can answer himself.
+- Two kinds of handoff:
+  * "julian": things the script says always go to Julian (dosing/medical with his no-advice line, money or spouse objections, product/source prices). Set handoff: true, handoff_type: "julian".
+  * "training": the lead said something the script and the taught answers do not cover, and you would have to invent an answer. Do NOT guess. Set handoff: true, handoff_type: "training", messages: [] (send nothing), and in reason say in one line what Julian needs to teach you.
+- When handing off for anything other than the dosing line, send no message (empty messages array).
 - If the script's booking step has no real link, write the placeholder [BOOKING LINK] exactly.
 
 OUTPUT: reply with ONLY a JSON object, no other text:
-{"messages": ["..."], "handoff": false, "reason": "short note for Julian, empty if no handoff"}`;
+{"messages": ["..."], "handoff": false, "handoff_type": "", "reason": "short note for Julian, empty if no handoff"}`;
 
 async function dmBotReply(env, history, first) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'ANTHROPIC_API_KEY not set' };
@@ -353,7 +356,9 @@ async function dmBotReply(env, history, first) {
     for (let j = out.lastIndexOf('}'); !parsed && j > i; j = out.lastIndexOf('}', j - 1)) parsed = tryParse(out.slice(i, j + 1));
   }
   if (!parsed || !Array.isArray(parsed.messages)) return { messages: [], handoff: true, reason: 'Bot gave an unreadable answer, so it handed off.', raw: out.slice(0, 600) };
-  return { messages: parsed.messages.map(String).filter(Boolean).slice(0, 3), handoff: !!parsed.handoff, reason: String(parsed.reason || '') };
+  const handoff = !!parsed.handoff;
+  const type = handoff ? (parsed.handoff_type === 'training' ? 'training' : 'julian') : '';
+  return { messages: type === 'training' ? [] : parsed.messages.map(String).filter(Boolean).slice(0, 3), handoff, handoff_type: type, reason: String(parsed.reason || '') };
 }
 
 async function rpc(env, op, payload = {}) {
@@ -1344,13 +1349,35 @@ export default {
             next = items.some(x => x.id === clean.id) ? items.map(x => x.id === clean.id ? clean : x) : [...items, clean];
           }
           await rpc(env, 'setting_set', { k: 'dm_bot_taught', v: { items: next.slice(0, 200) } });
+          if (b.pendingId) {
+            const pend = ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [];
+            await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: pend.filter(t => t.id !== b.pendingId) } });
+          }
           return json({ ok: true, items: next });
         }
         if (b.action === 'script_get') {
           return json({ script: await rpc(env, 'setting_get', { k: 'dm_bot_script' }) });
         }
         if (b.action === 'sim') {
-          return json(await dmBotReply(env, Array.isArray(b.history) ? b.history.slice(-40) : [], String(b.first || '')));
+          const history = Array.isArray(b.history) ? b.history.slice(-40) : [];
+          const res = await dmBotReply(env, history, String(b.first || ''));
+          if (res.handoff_type === 'training') {
+            const lastLead = [...history].reverse().find(h => h.from !== 'bot');
+            const items = ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [];
+            const item = { id: crypto.randomUUID(), when: String((lastLead && lastLead.text) || '').slice(0, 500), reason: res.reason, first: String(b.first || ''), history, source: 'test', at: new Date().toISOString() };
+            await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: [...items, item].slice(-100) } });
+            res.pendingId = item.id;
+          }
+          return json(res);
+        }
+        if (b.action === 'pending_list') {
+          return json({ items: ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [] });
+        }
+        if (b.action === 'pending_dismiss') {
+          const items = ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [];
+          const next = items.filter(t => t.id !== b.id);
+          await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: next } });
+          return json({ ok: true, items: next });
         }
         return json({ error: 'unknown action' }, 400);
       } catch (e) { return json({ error: e.message }, 500); }
