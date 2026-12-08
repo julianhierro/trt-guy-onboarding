@@ -312,6 +312,19 @@ HARD RULES
 OUTPUT: reply with ONLY a JSON object, no other text:
 {"messages": ["..."], "handoff": false, "handoff_type": "", "reason": "short note for Julian, empty if no handoff"}`;
 
+// Telegram ping to Julian (DM bot needs training / handoffs). Never throws.
+async function tgNotify(env, text) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text, parse_mode: 'HTML', disable_web_page_preview: true }),
+    });
+    return r.ok;
+  } catch (e) { return false; }
+}
+const htmlEsc = s => String(s || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
 async function dmBotReply(env, history, first) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'ANTHROPIC_API_KEY not set' };
   const s = await rpc(env, 'setting_get', { k: 'dm_bot_script' });
@@ -1367,8 +1380,12 @@ export default {
             const item = { id: crypto.randomUUID(), when: String((lastLead && lastLead.text) || '').slice(0, 500), reason: res.reason, first: String(b.first || ''), history, source: 'test', at: new Date().toISOString() };
             await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: [...items, item].slice(-100) } });
             res.pendingId = item.id;
+            res.notified = await tgNotify(env, `🧠 <b>DM bot needs training</b> (test chat)\n\n<b>${htmlEsc(item.first || 'Lead')}:</b> "${htmlEsc(item.when)}"\n${htmlEsc(res.reason)}\n\n👉 Teach it: https://trt-guy.com/dm-bot-test/?teach=${item.id}`);
           }
           return json(res);
+        }
+        if (b.action === 'tg_test') {
+          return json({ ok: await tgNotify(env, '✅ <b>DM bot</b> can reach you on Telegram. Training requests will show up here.'), configured: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) });
         }
         if (b.action === 'pending_list') {
           return json({ items: ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [] });

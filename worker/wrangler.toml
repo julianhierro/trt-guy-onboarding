@@ -16,6 +16,8 @@ LOCATION_ID = "WmcafLXT7njeQOu3fqlP"
 # Meta Pixel. The CAPI token is a secret: wrangler secret put META_CAPI_TOKEN
 META_PIXEL_ID = "1112141834609992"
 NOTIFY_EMAIL = "julian@trt-guy.com"
+# DM bot pings go to Julian's private Telegram chat. Bot token is a secret: TELEGRAM_BOT_TOKEN
+TELEGRAM_CHAT_ID = "1388316979"
 EMAIL_FROM = "TRT Guy <julian@trt-guy.com>"
 SUPABASE_URL = "https://nmxrdxkwfuxomytthmfj.supabase.co"
 
