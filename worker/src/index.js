@@ -293,6 +293,66 @@ const RESERVED_SLUGS = new Set(['api', 'app', 'approved', 'client', 'clients', '
 
 const managerKey = env => env.MANAGER_KEY || env.EDIT_KEY || 'Hierro2026';
 
+// ── DM bot brain. history = [{from:'lead'|'bot', text}]. Returns
+//    { messages: [..], handoff: bool, reason }. The script (Julian's own wording) is the
+//    only source of what the bot may say.
+const DM_BOT_RULES = `You are running Julian's Instagram DMs for TRT Guy, replying to leads from his "100 mg/week" ad who messaged the keyword "Coach".
+
+HARD RULES
+- Use ONLY Julian's wording from the SCRIPT below. Pick the right line for where the chat is. You may fill in the lead's first name, use his short bridges ("Hell yeah", "Got it man", "Excellent man", "Sounds good man"), and adapt a follow-up to what the lead said (e.g. their sport). Never write new sales copy, claims, prices, guarantees or results.
+- Text like Julian: short, casual, lowercase is fine, no emojis unless the script has them, no bullet lists, no em dashes. Usually 1 message, at most 2.
+- Follow the script's steps in order. Skip a step the lead already answered. One question at a time.
+- NEVER give doses, cycles, protocols, bloodwork reads or medical advice. If asked, send Julian's "not a good idea to give you all this personal advice over a dm" line from the script and hand off.
+- Hand off (handoff: true) for anything the script says to hand off, or anything the script doesn't cover. When handing off for a non-medical reason, send no message (empty messages array) so Julian can answer himself.
+- If the script's booking step has no real link, write the placeholder [BOOKING LINK] exactly.
+
+OUTPUT: reply with ONLY a JSON object, no other text:
+{"messages": ["..."], "handoff": false, "reason": "short note for Julian, empty if no handoff"}`;
+
+async function dmBotReply(env, history, first) {
+  if (!env.ANTHROPIC_API_KEY) return { error: 'ANTHROPIC_API_KEY not set' };
+  const s = await rpc(env, 'setting_get', { k: 'dm_bot_script' });
+  const script = (s && s.text) || '';
+  if (!script) return { error: 'No script saved yet' };
+  // Claude needs alternating turns starting with the lead: merge consecutive same-side lines.
+  const groups = [];
+  for (const h of history) {
+    const role = h.from === 'bot' ? 'assistant' : 'user';
+    const text = String(h.text || '').slice(0, 2000);
+    if (!text) continue;
+    const last = groups[groups.length - 1];
+    if (last && last.role === role) last.texts.push(text); else groups.push({ role, texts: [text] });
+  }
+  const turns = groups.map(g => ({
+    role: g.role,
+    content: g.role === 'user' ? g.texts.join('\n') : JSON.stringify({ messages: g.texts, handoff: false, reason: '' }),
+  }));
+  if (!turns.length || turns[0].role !== 'user') return { error: 'Conversation must start with the lead' };
+  if (turns[turns.length - 1].role !== 'user') return { messages: [], handoff: false, reason: 'waiting for the lead' };
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 600,
+      system: `${DM_BOT_RULES}\n\nLead's first name: ${first || '(unknown, use "brother")'}\n\nSCRIPT:\n${script}`,
+      messages: turns,
+    }),
+  });
+  const t = await r.text();
+  if (!r.ok) { let m = ''; try { m = JSON.parse(t).error.message; } catch (e) { m = t.slice(0, 200); } return { error: `Claude API (${r.status}): ${m}` }; }
+  const out = (JSON.parse(t).content || []).filter(c => c.type === 'text').map(c => c.text).join('');
+  // Find the JSON object even if the model wrapped it in text or code fences.
+  let parsed = null;
+  const tryParse = x => { try { const o = JSON.parse(x); return o && Array.isArray(o.messages) ? o : null; } catch (e) { return null; } };
+  parsed = tryParse(out.trim());
+  for (let i = out.indexOf('{"messages"'); !parsed && i !== -1; i = out.indexOf('{"messages"', i + 1)) {
+    for (let j = out.lastIndexOf('}'); !parsed && j > i; j = out.lastIndexOf('}', j - 1)) parsed = tryParse(out.slice(i, j + 1));
+  }
+  if (!parsed || !Array.isArray(parsed.messages)) return { messages: [], handoff: true, reason: 'Bot gave an unreadable answer, so it handed off.', raw: out.slice(0, 600) };
+  return { messages: parsed.messages.map(String).filter(Boolean).slice(0, 3), handoff: !!parsed.handoff, reason: String(parsed.reason || '') };
+}
+
 async function rpc(env, op, payload = {}) {
   const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/tg_client_api`, {
     method: 'POST',
@@ -1255,6 +1315,26 @@ export default {
     }
 
     // ── "100 mg/week" DM ads call tracker (trt-guy.com/dm-ads/). All manual daily numbers. ──
+    // ── DM bot: script storage + test chat. Script lives in tg_settings 'dm_bot_script'
+    //    (NOT in this public repo). Manager passcode on every action.
+    if (url.pathname === '/dm-bot' && request.method === 'POST') {
+      if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
+      try {
+        const b = await request.json().catch(() => ({}));
+        if (b.action === 'script_set') {
+          await rpc(env, 'setting_set', { k: 'dm_bot_script', v: { text: String(b.text || ''), updatedAt: new Date().toISOString() } });
+          return json({ ok: true });
+        }
+        if (b.action === 'script_get') {
+          return json({ script: await rpc(env, 'setting_get', { k: 'dm_bot_script' }) });
+        }
+        if (b.action === 'sim') {
+          return json(await dmBotReply(env, Array.isArray(b.history) ? b.history.slice(-40) : [], String(b.first || '')));
+        }
+        return json({ error: 'unknown action' }, 400);
+      } catch (e) { return json({ error: e.message }, 500); }
+    }
+
     // ── DM bot groundwork: read past Instagram DMs (manager passcode) so the bot's script
     //    can be built from Julian's own replies. Read-only.
     if (url.pathname === '/dm-bot' && request.method === 'GET') {
