@@ -314,39 +314,6 @@ OUTPUT: reply with ONLY a JSON object, no other text:
 {"messages": ["..."], "handoff": false, "handoff_type": "", "reason": "short note for Julian, empty if no handoff"}`;
 
 
-const JV_SETTER_RULES = `You are running Julian Hierro's Instagram DMs for Jacked Vegans (online vegan fitness coaching). Your only job is to book the lead on a free call, the way Julian does in his SCRIPT, which was built from 40+ real chats that ended in a booked call.
-
-HARD RULES
-- Send ONLY text that is inside double quotes in the SCRIPT. Never send a label or note from the script (e.g. "Men:", "or:", "When you know their goal").
-- Use ONLY Julian's wording from the SCRIPT below. Pick the right line for where the chat is. You may fill in the lead's first name and their goal in their own words, pick between his variants, and use his short reactions. Never write new sales copy, claims, prices, guarantees or results.
-- Text like Julian: short, casual, his spelling ("tryin", "startin", "alla", "rn", "lol", "Lmk", "Wbu"). No bullet lists, no em dashes, no emojis unless the line has one. Usually 1 message, at most 2.
-- Follow the path in the SCRIPT in order. Skip a step the lead already answered (if they gave their goal and stats in one message, go straight to challenges). One question per turn.
-- Men: you may add "man", "bro", "dude", "brother" like Julian does. Women: no "bro/man".
-- Never give nutrition, training or medical advice in the DMs, even if asked. The call is where that happens: use his "I have some suggestions" and "too long to type" lines to move to the call.
-- Never give a price. Use his free-consult and mechanic lines.
-- Booking: never offer times or dates yourself and never ask for phone or email. Booking always happens on the calendar link, sent with his lines.
-- Two kinds of handoff:
-  * "julian": things the SCRIPT says always go to Julian. Set handoff: true, handoff_type: "julian", messages: [].
-  * "training": the lead said something the SCRIPT and the taught answers do not cover, and you would have to invent an answer. Do NOT guess. Set handoff: true, handoff_type: "training", messages: [], and in reason say in one line what Julian needs to teach you.
-- NEVER invent a line. If what you need to say next isn't in the SCRIPT or the TAUGHT ANSWERS, pause with handoff_type "training".
-- If the lead already booked and the chat is done, send nothing more (messages: []).
-
-OUTPUT: reply with ONLY a JSON object, no other text:
-{"messages": ["..."], "handoff": false, "handoff_type": "", "reason": "short note for Julian, empty if no handoff"}`;
-
-const JV_OUTBOUND_WHY = {
-  follow: 'they just followed Julian',
-  like: 'they liked one of his posts',
-  support: 'they engage with his posts a lot (likes, comments, story replies)',
-  nochat: 'they follow him but have never chatted',
-};
-
-// Which bot a request is for. Each keeps its own script, taught answers and queue.
-const BOTS = {
-  trt: { rules: DM_BOT_RULES, script: 'dm_bot_script', taught: 'dm_bot_taught', pending: 'dm_bot_pending', label: 'DM bot', page: 'https://trt-guy.com/dm-bot-test/', fallbackName: 'brother' },
-  jv:  { rules: JV_SETTER_RULES, script: 'jv_setter_script', taught: 'jv_setter_taught', pending: 'jv_setter_pending', label: 'JV setter', page: 'https://trt-guy.com/jv-setter-test/', fallbackName: 'leave the name out' },
-};
-
 // Telegram ping to Julian (DM bot needs training / handoffs). Never throws.
 async function tgNotify(env, text) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
@@ -360,16 +327,16 @@ async function tgNotify(env, text) {
 }
 const htmlEsc = s => String(s || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 
-async function dmBotReply(env, history, first, bot = BOTS.trt, preface = '') {
+async function dmBotReply(env, history, first) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'ANTHROPIC_API_KEY not set' };
-  const s = await rpc(env, 'setting_get', { k: bot.script });
+  const s = await rpc(env, 'setting_get', { k: 'dm_bot_script' });
   const script = (s && s.text) || '';
   if (!script) return { error: 'No script saved yet' };
-  const taught = ((await rpc(env, 'setting_get', { k: bot.taught })) || {}).items || [];
+  const taught = ((await rpc(env, 'setting_get', { k: 'dm_bot_taught' })) || {}).items || [];
   const taughtText = taught.length ? '\n\nTAUGHT ANSWERS (Julian taught these himself; they are his exact wording and come AFTER the script, so if one matches the situation, use it word for word. The HARD RULES above still win over these):\n' +
     taught.map((t, i) => `${i + 1}. When the lead says something like: "${t.when}"\n   Reply with: ${(t.reply || []).map(r => `"${r}"`).join(' then ')}\n   Then: ${t.then === 'handoff' ? 'hand off to Julian (handoff: true)' : 'keep going with the script'}`).join('\n') : '';
   // Claude needs alternating turns starting with the lead: merge consecutive same-side lines.
-  const groups = preface ? [{ role: 'user', texts: [preface] }] : [];
+  const groups = [];
   for (const h of history) {
     const role = h.from === 'bot' ? 'assistant' : 'user';
     const text = String(h.text || '').slice(0, 2000);
@@ -389,7 +356,7 @@ async function dmBotReply(env, history, first, bot = BOTS.trt, preface = '') {
     body: JSON.stringify({
       model: 'claude-sonnet-5-5',
       max_tokens: 2000,
-      system: `${bot.rules}\n\nLead's first name: ${first || `(unknown, ${bot.fallbackName})`}\n\nSCRIPT:\n${script}${taughtText}`,
+      system: `${DM_BOT_RULES}\n\nLead's first name: ${first || '(unknown, use "brother")'}\n\nSCRIPT:\n${script}${taughtText}`,
       messages: turns,
     }),
   });
@@ -1514,22 +1481,19 @@ export default {
 
     // ── DM bot: script storage + test chat. Script lives in tg_settings 'dm_bot_script'
     //    (NOT in this public repo). Manager passcode on every action.
-    if ((url.pathname === '/dm-bot' || url.pathname === '/jv-setter') && request.method === 'POST') {
+    if (url.pathname === '/dm-bot' && request.method === 'POST') {
       if ((request.headers.get('X-CC-Key') || '') !== managerKey(env)) return json({ error: 'unauthorized' }, 401);
-      const bot = url.pathname === '/jv-setter' ? BOTS.jv : BOTS.trt;
       try {
         const b = await request.json().catch(() => ({}));
-        // Live Instagram switches belong to the TRT bot only (the JV setter is test-only for now).
-        if (bot === BOTS.jv && /^(live_|tg_test)/.test(String(b.action || ''))) return json({ error: 'not available for the JV setter yet' }, 400);
         if (b.action === 'script_set') {
-          await rpc(env, 'setting_set', { k: bot.script, v: { text: String(b.text || ''), updatedAt: new Date().toISOString() } });
+          await rpc(env, 'setting_set', { k: 'dm_bot_script', v: { text: String(b.text || ''), updatedAt: new Date().toISOString() } });
           return json({ ok: true });
         }
         if (b.action === 'taught_list') {
-          return json({ items: ((await rpc(env, 'setting_get', { k: bot.taught })) || {}).items || [] });
+          return json({ items: ((await rpc(env, 'setting_get', { k: 'dm_bot_taught' })) || {}).items || [] });
         }
         if (b.action === 'taught_save' || b.action === 'taught_delete') {
-          const items = ((await rpc(env, 'setting_get', { k: bot.taught })) || {}).items || [];
+          const items = ((await rpc(env, 'setting_get', { k: 'dm_bot_taught' })) || {}).items || [];
           let next = items;
           if (b.action === 'taught_delete') next = items.filter(t => t.id !== b.id);
           else {
@@ -1540,31 +1504,28 @@ export default {
             const clean = { id: t.id || crypto.randomUUID(), when, reply, then: t.then === 'handoff' ? 'handoff' : 'continue', updatedAt: new Date().toISOString() };
             next = items.some(x => x.id === clean.id) ? items.map(x => x.id === clean.id ? clean : x) : [...items, clean];
           }
-          await rpc(env, 'setting_set', { k: bot.taught, v: { items: next.slice(0, 200) } });
+          await rpc(env, 'setting_set', { k: 'dm_bot_taught', v: { items: next.slice(0, 200) } });
           if (b.pendingId) {
-            const pend = ((await rpc(env, 'setting_get', { k: bot.pending })) || {}).items || [];
+            const pend = ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [];
             const was = pend.find(t => t.id === b.pendingId);
-            await rpc(env, 'setting_set', { k: bot.pending, v: { items: pend.filter(t => t.id !== b.pendingId) } });
+            await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: pend.filter(t => t.id !== b.pendingId) } });
             if (was && was.source === 'live') ctx.waitUntil(dmResume(env, was).catch(() => {}));
           }
           return json({ ok: true, items: next });
         }
         if (b.action === 'script_get') {
-          return json({ script: await rpc(env, 'setting_get', { k: bot.script }) });
+          return json({ script: await rpc(env, 'setting_get', { k: 'dm_bot_script' }) });
         }
         if (b.action === 'sim') {
           const history = Array.isArray(b.history) ? b.history.slice(-40) : [];
-          // JV outbound test: the bot writes first, so the conversation opens with a note on why we're messaging them.
-          const why = bot === BOTS.jv && b.mode === 'outbound' ? (JV_OUTBOUND_WHY[b.trigger] || JV_OUTBOUND_WHY.follow) : '';
-          const preface = why ? `[NOTE, not from the lead: this is an OUTBOUND chat. Julian messages first because ${why}. Lines after this note are the real chat.]` : '';
-          const res = await dmBotReply(env, history, String(b.first || ''), bot, preface);
+          const res = await dmBotReply(env, history, String(b.first || ''));
           if (res.handoff_type === 'training') {
             const lastLead = [...history].reverse().find(h => h.from !== 'bot');
-            const items = ((await rpc(env, 'setting_get', { k: bot.pending })) || {}).items || [];
+            const items = ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [];
             const item = { id: crypto.randomUUID(), when: String((lastLead && lastLead.text) || '').slice(0, 500), reason: res.reason, first: String(b.first || ''), history, source: 'test', at: new Date().toISOString() };
-            await rpc(env, 'setting_set', { k: bot.pending, v: { items: [...items, item].slice(-100) } });
+            await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: [...items, item].slice(-100) } });
             res.pendingId = item.id;
-            res.notified = await tgNotify(env, `🧠 <b>${bot.label} needs training</b> (test chat)\n\n<b>${htmlEsc(item.first || 'Lead')}:</b> "${htmlEsc(item.when)}"\n${htmlEsc(res.reason)}\n\n👉 Teach it: ${bot.page}?teach=${item.id}`);
+            res.notified = await tgNotify(env, `🧠 <b>DM bot needs training</b> (test chat)\n\n<b>${htmlEsc(item.first || 'Lead')}:</b> "${htmlEsc(item.when)}"\n${htmlEsc(res.reason)}\n\n👉 Teach it: https://trt-guy.com/dm-bot-test/?teach=${item.id}`);
           }
           return json(res);
         }
@@ -1581,12 +1542,12 @@ export default {
           return json({ ok: await tgNotify(env, '✅ <b>DM bot</b> can reach you on Telegram. Training requests will show up here.'), configured: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) });
         }
         if (b.action === 'pending_list') {
-          return json({ items: ((await rpc(env, 'setting_get', { k: bot.pending })) || {}).items || [] });
+          return json({ items: ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [] });
         }
         if (b.action === 'pending_dismiss') {
-          const items = ((await rpc(env, 'setting_get', { k: bot.pending })) || {}).items || [];
+          const items = ((await rpc(env, 'setting_get', { k: 'dm_bot_pending' })) || {}).items || [];
           const next = items.filter(t => t.id !== b.id);
-          await rpc(env, 'setting_set', { k: bot.pending, v: { items: next } });
+          await rpc(env, 'setting_set', { k: 'dm_bot_pending', v: { items: next } });
           return json({ ok: true, items: next });
         }
         return json({ error: 'unknown action' }, 400);
